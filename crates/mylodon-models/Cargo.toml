@@ -1,0 +1,25 @@
+[package]
+name = "mylodon-models"
+description = "Mylodon's model definitions and loaders."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+cuda = ["mylodon-kernels/cuda"]
+
+[dependencies]
+mylodon-core = { workspace = true }
+mylodon-kernels = { workspace = true }
+mylodon-quant = { workspace = true }
+mylodon_ternary = { workspace = true }
+safetensors = "0.8.0"
+serde_json = "1.0.151"
+
+[lints]
+workspace = true

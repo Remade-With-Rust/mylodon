@@ -1,0 +1,23 @@
+[package]
+name = "mylodon-kernels"
+description = "Mylodon's GPU runtime: its kernels launched through the CUDA driver. The only crate here with `unsafe`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+cuda = ["dep:cudarc"]
+
+[dependencies]
+cudarc = { version = "0.19.9", default-features = false, features = ["driver", "std", "dynamic-loading", "nvrtc", "cuda-13030"], optional = true }
+memmap2 = "0.9.11"
+mylodon-core = { workspace = true }
+mylodon_ternary = { workspace = true }
+
+[lints]
+workspace = true

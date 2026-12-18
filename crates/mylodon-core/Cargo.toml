@@ -1,0 +1,26 @@
+[package]
+name = "mylodon-core"
+description = "Mylodon's vocabulary and scalar kernel bodies: no_std, no dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version = "1.85"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["std"]
+std = []
+alloc = []
+rustc-nvptx = []
+small-outs = []
+small-outs-4 = []
+
+[dependencies]
+
+[lints]
+workspace = true

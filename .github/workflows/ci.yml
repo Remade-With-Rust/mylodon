@@ -1,0 +1,45 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 6 * * 1" # every Monday, so a new advisory against a locked dependency fails a run
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install
+      # The driver is loaded at run time, so this builds without a GPU or a CUDA toolkit.
+      - run: cargo build --workspace --features mylodon/cuda --locked
+      - name: The JSON patch reached the whole graph
+        shell: bash
+        run: cargo tree -i serde_json --locked | head -1 | grep -q rusty_json_turbo
+
+  no-c:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install
+      - name: No C compiler is needed
+        env:
+          CC: /bin/false
+          CXX: /bin/false
+        run: cargo check -p mylodon-serve --locked
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          rust-version: "1.98.0"

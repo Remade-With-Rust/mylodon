@@ -1,0 +1,31 @@
+[package]
+name = "mylodon"
+description = "A GGUF chat model served on an NVIDIA GPU: load, chat, stream, tools, cancel."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+
+[features]
+default = []
+cuda = ["mylodon-kernels/cuda"]
+
+[dependencies]
+oxicode = "0.2.6"
+mylodon-data = { workspace = true }
+mylodon-gguf = { path = "../mylodon-gguf", version = "0.1.0", default-features = false }
+mylodon-kernels = { workspace = true }
+mylodon-models = { workspace = true }
+mylodon-engine = { path = "../mylodon-engine", version = "0.1.0", default-features = false }
+mylodon_ternary = { workspace = true }
+serde_json = "1.0.151"
+
+[dev-dependencies]
+mylodon-alloc = { workspace = true }
+
+[lints]
+workspace = true

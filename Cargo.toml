@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mylodon-alloc",
+    "crates/mylodon-core",
+    "crates/mylodon-data",
+    "crates/mylodon-gguf",
+    "crates/mylodon-kernels",
+    "crates/mylodon-models",
+    "crates/mylodon-quant",
+    "crates/mylodon-engine",
+    "crates/mylodon_ternary",
+    "crates/mylodon",
+    "crates/mylodon-serve",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Remade-With-Rust/mylodon"
+homepage = "https://www.mata.network/"
+authors = ["Remade With Rust"]
+
+[workspace.dependencies]
+mylodon-alloc = { path = "crates/mylodon-alloc", version = "0.1.0", default-features = false }
+mylodon-core = { path = "crates/mylodon-core", version = "0.1.0", default-features = false }
+mylodon-data = { path = "crates/mylodon-data", version = "0.1.0", default-features = false }
+mylodon-gguf = { path = "crates/mylodon-gguf", version = "0.1.0", default-features = false }
+mylodon-kernels = { path = "crates/mylodon-kernels", version = "0.1.0", default-features = false }
+mylodon-models = { path = "crates/mylodon-models", version = "0.1.0", default-features = false }
+mylodon-quant = { path = "crates/mylodon-quant", version = "0.1.0", default-features = false }
+mylodon-engine = { path = "crates/mylodon-engine", version = "0.1.0", default-features = false }
+mylodon_ternary = { path = "crates/mylodon_ternary", version = "0.1.0", default-features = false }
+
+# A program that depends on Mylodon from git repeats these lines in its own workspace: a
+# dependency's patches are not applied.
+[patch.crates-io]
+# serde_json, faster, with the same output.
+serde_json = { git = "https://github.com/Remade-With-Rust/rusty_json_turbo", branch = "master" }
+# tokenizers with its regular expressions in pure Rust: no C is built.
+tokenizers = { git = "https://github.com/Remade-With-Rust/tokenizers", branch = "v0.22-rusty-expressions" }
+# minijinja with a size limit, so a model file's chat template cannot exhaust memory.
+minijinja = { git = "https://github.com/Remade-With-Rust/minijinja", branch = "v2.24-size-limit" }
+minijinja-contrib = { git = "https://github.com/Remade-With-Rust/minijinja", branch = "v2.24-size-limit" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+codegen-units = 1

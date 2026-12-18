@@ -1,0 +1,16 @@
+[package]
+name = "mylodon-alloc"
+description = "Mylodon's allocator seam: one crate, one choice, declared only by its binaries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+rusty_alloc-api = "2.7.1"
+
+[lints]
+workspace = true

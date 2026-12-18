@@ -1,0 +1,20 @@
+[package]
+name = "mylodon-data"
+description = "Mylodon's tokenizer, chat templates and tool-call formats."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+minijinja = { version = "2", features = ["loop_controls", "fuel", "preserve_order"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+mylodon-core = { workspace = true }
+serde_json = "1.0.151"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+
+[lints]
+workspace = true

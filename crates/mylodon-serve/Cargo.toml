@@ -1,0 +1,25 @@
+[package]
+name = "mylodon-serve"
+description = "`mylodon serve`: a GGUF chat model behind OpenAI's chat-completions API, one binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "mylodon"
+path = "src/main.rs"
+
+[features]
+default = ["cuda"]
+cuda = ["mylodon/cuda"]
+
+[dependencies]
+mylodon = { path = "../mylodon" , version = "0.1.0" }
+mylodon-alloc = { workspace = true }
+
+[lints]
+workspace = true
