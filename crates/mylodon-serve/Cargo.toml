@@ -18,7 +18,7 @@ default = ["cuda"]
 cuda = ["mylodon/cuda"]
 
 [dependencies]
-mylodon = { path = "../mylodon" , version = "0.1.0" }
+mylodon = { path = "../mylodon" , version = "0.1.1" }
 mylodon-alloc = { workspace = true }
 
 [lints]

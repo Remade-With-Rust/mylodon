@@ -407,10 +407,15 @@ pub fn generate_cached_until(
     for _ in 0..max_new {
         // Greedy needs only the argmax: on the device, one word back instead of the vocabulary.
         let next = match (&mut *cache, s.greedy()) {
-            (Some(c), true) => m.greedy_next_cached(c, &ids)?,
+            (Some(c), true) if out.is_empty() => m.greedy_next_cached(c, &ids)?,
+            (Some(c), true) => m.greedy_next_in_reply(c, &ids)?,
             (None, true) => m.greedy_next(&ids)?,
             (Some(c), false) => {
-                m.last_logits_cached_into(c, &ids, &mut logits)?;
+                if out.is_empty() {
+                    m.last_logits_cached_into(c, &ids, &mut logits)?;
+                } else {
+                    m.last_logits_in_reply(c, &ids, &mut logits)?;
+                }
                 u32::try_from(choose_with(&logits, s, &mut state, &mut probs, &[])).map_err(|_| Error::Geometry)?
             }
             (None, false) => u32::try_from(choose_with(&m.last_logits(&ids)?, s, &mut state, &mut probs, &[]))
@@ -455,7 +460,8 @@ pub fn generate_detailed(
     let (mut probs, mut logits) = (Vec::new(), Vec::new());
     for _ in 0..max_new {
         match &mut *cache {
-            Some(c) => m.last_logits_cached_into(c, &ids, &mut logits)?,
+            Some(c) if out.is_empty() => m.last_logits_cached_into(c, &ids, &mut logits)?,
+            Some(c) => m.last_logits_in_reply(c, &ids, &mut logits)?,
             None => logits = m.last_logits(&ids)?,
         }
         let next =

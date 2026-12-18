@@ -62,7 +62,8 @@ pub use mylodon_engine::{Finish, TokenLogprob, ToolCall};
 pub struct Options {
     /// The most positions a conversation and its reply may take (the KV cache's size). A
     /// conversation that fills it is refused with an [`Event::Failed`] that says so (which turns
-    /// to drop is the caller's choice); a reply that reaches it ends with [`Finish::Length`].
+    /// to drop is the caller's choice); a reply that reaches it ends with [`Finish::Length`]. A
+    /// model that reaches fewer (Phi-3.5's 4,096) opens with those ([`Model::max_seq`]).
     pub max_seq: usize,
     /// Where the prepared directory goes; `None` puts it beside the GGUF, as `<file>.mylodon`.
     pub cache_dir: Option<PathBuf>,
@@ -465,6 +466,9 @@ impl Model {
             mylodon_data::HfTokenizer::from_file(&dir.join("tokenizer.json"))
                 .map_err(|e| format!("{}: the tokenizer: {e}", dir.display()))?,
         );
+        // No more positions than the model's rope reaches: a conversation past them is refused as a
+        // full context, and clients are told the length that holds.
+        let max_seq = positions(&dir, options.max_seq)?;
         // A serving engine: an untied head (the 8B's) is read from its own blocks, with no dense
         // copy on the card (`memory::need` counts it so).
         mylodon_models::qlora::serve_heads_from_codes();
@@ -478,7 +482,7 @@ impl Model {
             let least = if options.fewer_sessions { 1 } else { asked };
             (least..=asked)
                 .rev()
-                .map(|n| memory::need_chunked(&bytes, options.max_seq.saturating_mul(n), chunked).map(|need| (n, need)))
+                .map(|n| memory::need_chunked(&bytes, max_seq.saturating_mul(n), chunked).map(|need| (n, need)))
                 .collect::<Result<_, _>>()
                 .map_err(|e| format!("{}: {e}", gguf.display()))?
         };
@@ -486,7 +490,7 @@ impl Model {
         let (jobs, inbox) = channel::<Job>();
         let (ready, opened) = channel::<Result<Memory, String>>();
         let generated = Arc::new(AtomicUsize::new(0));
-        let (count, max_seq) = (Arc::clone(&generated), options.max_seq);
+        let count = Arc::clone(&generated);
         let worker = std::thread::Builder::new()
             .name("mylodon".to_owned())
             .spawn(move || {
@@ -756,6 +760,16 @@ fn gpu_free() -> Option<u64> {
 #[cfg(not(feature = "cuda"))]
 fn gpu_free() -> Option<u64> {
     None
+}
+
+/// `asked` positions, or the fewer the model prepared at `dir` reaches: Phi-3's longrope is served
+/// within its original context (4,096 for the 128k files).
+fn positions(dir: &Path, asked: usize) -> Result<usize, String> {
+    let path = dir.join("config.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let config = mylodon_models::qlora::Config::from_hf(&v).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(config.longrope.map_or(asked, |l| asked.min(l.original)))
 }
 
 /// The first of `needs` (sessions and what they take) that fits what is free on `card` (and under

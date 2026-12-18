@@ -61,7 +61,7 @@ fn run() -> Result<(), String> {
     eprintln!(
         "mylodon: {name} on http://{host}:{port}/v1 ({} at once, {} positions each, prefix reuse {}, {})",
         model.sessions(),
-        options.max_seq,
+        model.max_seq(),
         mylodon::prefix_chunk().map_or_else(|| "off".to_owned(), |c| format!("in passes of {c}")),
         model.memory().card
     );

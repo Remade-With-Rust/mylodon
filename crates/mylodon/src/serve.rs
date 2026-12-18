@@ -212,6 +212,8 @@ fn request_of(v: &Value) -> Result<(Request, bool, bool), String> {
         r.frequency_penalty = f("frequency_penalty").map_or(0.0, |t| t as f32);
         r.presence_penalty = f("presence_penalty").map_or(0.0, |t| t as f32);
         r.min_p = f("min_p").map_or(0.0, |t| t as f32);
+        // Not OpenAI's, as `min_p` and `top_k` are not: the name vLLM and transformers give it.
+        r.repetition_penalty = f("repetition_penalty").map_or(1.0, |t| t as f32);
     }
     if let Some(k) = v.get("top_k").and_then(Value::as_u64) {
         r.top_k = usize::try_from(k).unwrap_or(0);

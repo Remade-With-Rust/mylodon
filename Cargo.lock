@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "mylodon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mylodon-alloc",
  "mylodon-data",
@@ -430,18 +430,18 @@ dependencies = [
 
 [[package]]
 name = "mylodon-alloc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusty_alloc-api",
 ]
 
 [[package]]
 name = "mylodon-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "mylodon-data"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "minijinja",
  "minijinja-contrib",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "mylodon-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mylodon-core",
  "mylodon-data",
@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "mylodon-gguf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mylodon-core",
  "mylodon-models",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "mylodon-kernels"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cudarc",
  "memmap2",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "mylodon-models"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mylodon-core",
  "mylodon-kernels",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "mylodon-quant"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mylodon-core",
  "safetensors",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "mylodon-serve"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mylodon",
  "mylodon-alloc",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "mylodon_ternary"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "nom"

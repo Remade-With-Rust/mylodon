@@ -343,9 +343,11 @@ impl<'m> Pool<'m> {
         Ok(())
     }
 
-    /// Whether `turn`'s next token is the device's argmax (greedy, nothing else asked).
+    /// Whether `turn`'s next token is the device's argmax (greedy, nothing else asked: a penalty
+    /// changes which token is the likeliest, so it needs the logits and the history).
     fn on_device(turn: &Turn) -> bool {
         turn.ask.sampling.greedy()
+            && !turn.ask.sampling.penalised()
             && turn.ask.logprobs.is_none()
             && turn.ask.constraint.as_ref().is_none_or(|c| c.free())
     }

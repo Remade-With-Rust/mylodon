@@ -19,7 +19,7 @@ generated alone. No C toolchain, no Python, no CUDA toolkit: the GPU driver is l
 kernels are compiled in.
 
 ```sh
-cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.1.0 --locked mylodon-serve
+cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.1.1 --locked mylodon-serve
 mylodon serve Qwen3-4B-Q4_K_M.gguf --port 8080
 ```
 
@@ -58,7 +58,9 @@ better for tok/s and worse for ms.
   onwards starts 2.5-3.8x later than llama.cpp's.
 - **More card memory:** 1.1-1.7x llama.cpp's for one chat of 4,096 tokens.
 
-### Known faults in v0.1.0
+### Known faults in v0.1.0, the version measured here
+
+Both are fixed in v0.1.1; the tables below are v0.1.0's.
 
 - **Phi-3.5 mini and Qwen3-8B with one chat** generate far slower than they should (14.5 and 9.2 tok/s, against
   82 and 38 tok/s for the same model in the concurrent test), and slower still after a long prompt.
@@ -111,7 +113,8 @@ output.
 
 ## What it serves
 
-- **Families:** Llama 3, Qwen3, Mistral, Gemma 3, Phi-3.5 and Phi-4-mini.
+- **Families:** Llama 3, Qwen3, Mistral, Gemma 3, Phi-3.5 and Phi-4-mini. The Phi files are served up to 4,096
+  positions, whatever `--max-seq` asks for.
 - **Files:** GGUF `Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`; the quantised weights are read where the file holds
   them.
 - **Cards:** NVIDIA with bf16 tensor cores (RTX 30 / 40 class, compute capability 8.0 and up), through the
@@ -153,7 +156,7 @@ patches. A program that uses the library repeats them in its own workspace:
 
 ```toml
 [dependencies]
-mylodon = { git = "https://github.com/Remade-With-Rust/mylodon", tag = "v0.1.0", features = ["cuda"] }
+mylodon = { git = "https://github.com/Remade-With-Rust/mylodon", tag = "v0.1.1", features = ["cuda"] }
 
 [patch.crates-io]
 serde_json = { git = "https://github.com/Remade-With-Rust/rusty_json_turbo", branch = "master" }

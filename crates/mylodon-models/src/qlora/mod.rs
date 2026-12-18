@@ -3007,6 +3007,8 @@ impl<T: Wave> Model<T> {
             return Err(Error::Geometry);
         }
         cache.next = None;
+        mylodon_kernels::profile::count("kv steps", 1);
+        mylodon_kernels::profile::count("kv step tokens", 1);
         let bids = self.be.upload_scratch(&[id])?;
         let cu = self.offsets(1)?;
         let at = self.attention(1, 1, cu.as_ref());
@@ -3030,6 +3032,36 @@ impl<T: Wave> Model<T> {
         }
         let first = self.first_largest_rows(&self.last_row_scores(&h, 1)?, 1)?;
         first.first().copied().ok_or(Error::Format)
+    }
+
+    /// Whether `ids` is `cache`'s ids and one more, inside a reply, with [`prefix_chunk`] on: one
+    /// step then, not the rule a new prompt follows ([`KvCache::keeps`]), which runs the last
+    /// partial chunk again and so made each token of a reply cost up to a chunk.
+    fn steps_on(cache: &KvCache<T>, ids: &[i32]) -> Option<i32> {
+        let (&last, held) = ids.split_last()?;
+        (prefix_chunk().is_some() && held == cache.ids).then_some(last)
+    }
+
+    /// [`Self::greedy_next_cached`] for a reply's tokens after its first: one step a token.
+    ///
+    /// # Errors
+    /// As [`Self::greedy_next_cached`].
+    pub fn greedy_next_in_reply(&self, cache: &mut KvCache<T>, ids: &[i32]) -> Result<u32, Error> {
+        match Self::steps_on(cache, ids) {
+            Some(id) => self.step_greedy(cache, id),
+            None => self.greedy_next_cached(cache, ids),
+        }
+    }
+
+    /// [`Self::last_logits_cached_into`] for a reply's tokens after its first: one step a token.
+    ///
+    /// # Errors
+    /// As [`Self::last_logits_cached_into`].
+    pub fn last_logits_in_reply(&self, cache: &mut KvCache<T>, ids: &[i32], out: &mut Vec<f32>) -> Result<(), Error> {
+        match Self::steps_on(cache, ids) {
+            Some(id) => self.step_logits_into(cache, id, out),
+            None => self.last_logits_cached_into(cache, ids, out),
+        }
     }
 
     /// The scores after `id` (`[vocab]`, into `out`), `cache` stepped alone by one token.
