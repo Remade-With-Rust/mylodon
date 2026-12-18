@@ -37,8 +37,11 @@ laptop, and fixing the losses is the work for the next releases.
 **The opponent:** llama.cpp b13368, its official Windows CUDA build, with the same GGUF files, the same
 prompts and the same limits on chats and context. mistral.rs v0.9.5 does not build on Windows as released
 (two Linux-only calls), so it is not in this run; it will be added.
-**The method:** each test ran three times, and the table gives the median with the least and most in
-brackets. The card slowed for heat in about half the tests (153 of 294), and that slows both engines alike.
+**The method:** 15 runs an engine for one chat, 6 for first token, 5 for chats at once, 3 for the agent loop and loading, and
+1 for JSON schema and GSM8K. The tables give the median, with the least and
+most in brackets. About half the tests (153 of 294) were disturbed at every try: 150 by the card slowing for
+heat, 11 by other programs using the CPU (8 by both). Heat hit both engines, in 77 of Mylodon's 147 tests and 73
+of llama.cpp's, but not equally: Mylodon's median test ran slowed for 4.4% of its time, llama.cpp's for 2.0%.
 "Mylodon / llama.cpp" is a speed ratio for tokens per second and a time ratio for milliseconds: above 1.00x is
 better for tok/s and worse for ms.
 

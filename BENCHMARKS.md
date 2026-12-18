@@ -1,8 +1,11 @@
 # Mylodon v0.1.0 against llama.cpp: the full run
 
 One overnight run before the release: RTX 4060 Laptop GPU (8 GB, driver 616.64), Intel Core i7-14650HX, Windows 11;
-llama.cpp b13368 (official Windows CUDA build). Medians of three, least and most in brackets. The card slowed
-for heat in 153 of 294 tests, which slows both engines alike. The last column is Mylodon divided by
+llama.cpp b13368 (official Windows CUDA build). Medians, least and most in brackets:
+15 runs an engine for one chat, 6 for first token, 5 for chats at once, 3 for the agent loop and loading, and
+1 for JSON schema and GSM8K.
+Of 294 tests, 153 were disturbed at every try: 150 by the card slowing for heat, 11 by other programs using the
+CPU (8 by both). Heat hit both engines, but not equally (see the README). The last column is Mylodon divided by
 llama.cpp: above 1.00x is better for tok/s and right answers, worse for ms, seconds and MiB. How it was run
 and what it shows are in the [README](README.md#measured-against-llamacpp).
 
@@ -225,7 +228,7 @@ and what it shows are in the [README](README.md#measured-against-llamacpp).
 | start to first reply: s | 4.10 (4.09-25.37) | 2.61 (2.58-2.63) | 1.57x |
 | card memory, one chat of 4,096: MiB | 5,814 (5,787-5,843) | 5,249 (5,238-5,282) | 1.11x |
 
-Tests slowed for heat at every try: 153 of 294. Failed tests:
+Tests disturbed at every try (heat or other programs): 153 of 294. Failed tests:
 - Phi-3.5-mini-instruct-Q4_K_M / agent / mylodon / RuntimeError("{'message': 'generate: launch geometry out of range', 'type': 'invalid_request_error'}")
 - Phi-3.5-mini-instruct-Q4_K_M / ttft / mylodon / RuntimeError("{'message': 'generate: launch geometry out of range', 'type': 'invalid_request_error'}")
 - gemma-3-4b-it-Q4_K_M / ttft / llama / ConnectionResetError(10054, 'An existing connection was forcibly closed by the remote host', None, 10054, None)
