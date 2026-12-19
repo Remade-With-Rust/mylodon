@@ -17,10 +17,10 @@ cuda = ["mylodon-kernels/cuda"]
 [dependencies]
 oxicode = "0.2.6"
 mylodon-data = { workspace = true }
-mylodon-gguf = { path = "../mylodon-gguf", version = "0.1.1", default-features = false }
+mylodon-gguf = { path = "../mylodon-gguf", version = "0.1.2", default-features = false }
 mylodon-kernels = { workspace = true }
 mylodon-models = { workspace = true }
-mylodon-engine = { path = "../mylodon-engine", version = "0.1.1", default-features = false }
+mylodon-engine = { path = "../mylodon-engine", version = "0.1.2", default-features = false }
 mylodon_ternary = { workspace = true }
 serde_json = "1.0.151"
 

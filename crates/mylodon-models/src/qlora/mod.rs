@@ -27,10 +27,11 @@ use mylodon_core::kernel::activation::Gate;
 use mylodon_core::kernel::attention::Params;
 use mylodon_core::kernel::rms_norm::Variant;
 use mylodon_core::{Bf16, Element, Error, F16};
-use mylodon_kernels::backend::{Backend, Buffer, HeadScreen, NormAfter, Parked, Part};
+use mylodon_kernels::backend::{Backend, Buffer, HeadScreen, HeadWeight, NormAfter, Parked, Part};
 use mylodon_kernels::lora::{self, Adapter, Linear, Mlp, MlpSaved, Qkv, Weight};
 use mylodon_kernels::ops::{self, Attention};
 use mylodon_kernels::quant4::{self, Absmax, Nested, Quant4};
+use mylodon_kernels::slow;
 use mylodon_kernels::wave1::{self, RopeShape, Wave};
 use mylodon_quant::bnb_format::Tensors;
 use mylodon_quant::{FP4, NF4, QuantState, QuantType, bnb_format};
@@ -1011,6 +1012,10 @@ pub struct Model<T: Wave> {
     /// fewer bytes a token than the dense `bf16` head, and for an untied model no dense head held
     /// at all (1.24 GB on the 8B). Where [`head_codes_wanted`] says so.
     head_codes: Option<HeadCodes>,
+    /// A tied word table held as the file's `Q6_K` blocks alone, with no dense copy ([`lean_table`]):
+    /// the lookups, the greedy screen and the scores read it, each with the dense copy's bits. `embed`
+    /// is then a placeholder.
+    table: Option<mylodon_kernels::kq6::Kq6Buffers>,
     /// Greedy decoding's head screen ([`Backend::try_head_screen`], a byte a head weight): made
     /// beside the first KV cache with room for it, never inside a captured step; `None` where it
     /// does not run.
@@ -1313,6 +1318,15 @@ fn head_codes_wanted(untied: bool) -> bool {
     untied && SERVING_HEADS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a serving process ([`serve_heads_from_codes`]) holds a tied `Q6_K` word table as its
+/// blocks alone ([`Model::table`]): CUDA in fast mode, where every reader of it has an entry
+/// ([`Backend::table_kq6_ready`]).
+fn lean_table(be: &Backend, hidden: usize) -> bool {
+    SERVING_HEADS.load(std::sync::atomic::Ordering::Relaxed)
+        && ops::tensor_cores()
+        && be.table_kq6_ready(hidden)
+}
+
 /// The block-quantised tensors of the `GGUF` `bytes` a loader serves from the file
 /// ([`Model::load_shards_kq4`]'s `kq4`): every `blk.{i}.*` projection of `Q4_K`, `Q6_K`, `Q5_K`
 /// or `Q8_0`, the embedding and an untied head, under their Hugging Face names.
@@ -1503,7 +1517,7 @@ impl<T: Wave> Model<T> {
         let file = files.as_slice();
         let served_embed = kq4.and_then(|k| k.get("model.embed_tokens.weight"));
         let codes_head = kq4.is_some() && head_codes_wanted(false);
-        let mut head_codes = None;
+        let (mut head_codes, mut table) = (None, None);
         let (embed, embed_host) = if let (Some(&(ref raw, ty)), false) = (served_embed, cfg.tied) {
             // A served GGUF's own embedding beside its own head (the 8B): the lookups read it on
             // the host, so it is decoded there from the file's blocks, by the device kernels'
@@ -1523,6 +1537,11 @@ impl<T: Wave> Model<T> {
             // Where the head is held as codes, the blocks stay as the head's.
             let numel = cfg.vocab * cfg.hidden;
             match HeadCodes::upload(&be, raw, ty, numel)? {
+                // A serving process: the blocks alone (on Qwen3-4B 324 MB, where the table is 778).
+                Some(HeadCodes::Q6(q)) if !codes_head && lean_table(&be, cfg.hidden) => {
+                    table = Some(q);
+                    (be.zeros::<T>(1)?, None)
+                }
                 Some(codes) => {
                     let mut table = be.scratch::<T>(numel)?;
                     match &codes {
@@ -1535,7 +1554,14 @@ impl<T: Wave> Model<T> {
                     (table, None)
                 }
                 // `Q8_0` / `Q5_K`: expanded, the head dense.
-                None => (codes_expanded::<T>(&be, raw, ty, numel)?, None),
+                None => {
+                    slow::note(
+                        "the word table held expanded on the card ({a} words, width {b})",
+                        cfg.vocab,
+                        cfg.hidden,
+                    );
+                    (codes_expanded::<T>(&be, raw, ty, numel)?, None)
+                }
             }
         } else if cfg.tied {
             (dense::<T>(&be, file, "model.embed_tokens.weight")?, None)
@@ -1850,6 +1876,7 @@ impl<T: Wave> Model<T> {
             embed_host,
             lm_head,
             head_codes,
+            table,
             head_screen: std::sync::OnceLock::new(),
             norm,
             layers,
@@ -2170,20 +2197,30 @@ impl<T: Wave> Model<T> {
             // An extension of many tokens: the prefill's tensor-core attention with its queries at
             // `past ..` (a turn's tokens, a prompt's later chunks), where the decode attention ran
             // it a query at a time (~3.5x a prefill's time a token).
-            let tc = m >= ext_tc_min()
-                && (window == 0 || past + m <= window)
+            let many = m >= ext_tc_min()
                 && at.p.softcap == 0.0
                 && mylodon_kernels::ops::tensor_cores()
-                && mylodon_kernels::ops::tc_attention()
-                && be.try_attn_tc_ext(
+                && mylodon_kernels::ops::tc_attention();
+            let shape = (c.heads, c.kv_heads, c.head_dim);
+            // Heads 256 wide (Gemma 3) have the windowed entry; the others need no window to reach back.
+            let tc = many
+                && (be.try_attn_tc_window(
                     (m, past),
-                    (c.heads, c.kv_heads, c.head_dim),
-                    at.p.scale,
+                    shape,
+                    (at.p.scale, window),
                     &q,
                     (ck, cv),
                     &mut attn,
                     &mut lse,
-                )?;
+                )? || (window == 0 || past + m <= window)
+                    && be.try_attn_tc_ext((m, past), shape, at.p.scale, &q, (ck, cv), &mut attn, &mut lse)?);
+            if many && !tc {
+                slow::note(
+                    "a continued chat's attention one query at a time (head size {a}, window {b})",
+                    c.head_dim,
+                    window,
+                );
+            }
             if tc {
             } else if window == 0 || past + m <= window {
                 let shape = (c.heads, c.kv_heads, c.head_dim, past + 1, m);
@@ -2403,7 +2440,11 @@ impl<T: Wave> Model<T> {
             return self.embed_scaled(self.be.upload_scratch(&rows)?);
         }
         let mut out = self.be.scratch::<T>(ids.len() * hidden)?;
-        ops::embed(&self.be, hidden, bids, &self.embed, &mut out)?;
+        if let Some(q) = &self.table {
+            self.be.try_embed_kq6(hidden, bids, q.raw(), &mut out)?.then_some(()).ok_or(Error::LoweringUnavailable)?;
+        } else {
+            ops::embed(&self.be, hidden, bids, &self.embed, &mut out)?;
+        }
         self.embed_scaled(out)
     }
 
@@ -2420,6 +2461,15 @@ impl<T: Wave> Model<T> {
         let mut out = self.be.scratch::<T>(rows.len())?;
         ops::add(&self.be, normaliser, &rows, &zero, &mut out)?;
         Ok(out)
+    }
+
+    /// The head as the greedy screen reads it: the word table's blocks where they are held alone, else
+    /// [`Self::head_w`].
+    fn head_weight(&self) -> HeadWeight<'_, T> {
+        match &self.table {
+            Some(q) => HeadWeight::Kq6(q.raw()),
+            None => HeadWeight::Dense(self.head_w()),
+        }
     }
 
     /// The loss head's weight `[vocab, hidden]`: `lm_head`, or the embedding when they are tied.
@@ -2556,7 +2606,10 @@ impl<T: Wave> Model<T> {
             Some(HeadCodes::Q6(q)) if m == 1 => be.try_gemv_kq6_f32((n, k), q, h, &mut y)?,
             Some(HeadCodes::Q6(q)) => be.try_gemv_kq6_rows_f32((m, n, k), q, h, &mut y)?,
             Some(HeadCodes::Q4(_)) => false,
-            None => ops::tensor_cores() && be.try_gemv_rows_f32((m, n, k), self.head_w(), h, &mut y)?,
+            None => match &self.table {
+                Some(q) => be.try_table_rows_f32((m, n, k), q.raw(), h, &mut y)?,
+                None => ops::tensor_cores() && be.try_gemv_rows_f32((m, n, k), self.head_w(), h, &mut y)?,
+            },
         };
         Ok(done.then_some(y))
     }
@@ -2654,20 +2707,20 @@ impl<T: Wave> Model<T> {
     }
 
     /// A batch of `caches` to step together ([`Self::batch_logits`]), or `None` where this model
-    /// cannot (off CUDA, Gemma's windows, heads wider than 128 or not dividing a warp).
+    /// cannot (off CUDA, Gemma's windows, heads wider than 128).
     ///
     /// # Errors
     /// Device errors.
     pub fn decode_batch(&self, caches: &[&KvCache<T>]) -> Result<Option<DecodeBatch>, Error> {
         let c = &self.cfg;
-        let d = c.head_dim;
-        if caches.is_empty()
-            || c.gemma.is_some()
-            || d == 0
-            || d > 128
-            || !d.is_multiple_of(8)
-            || !32usize.is_multiple_of(d / 8)
-        {
+        if caches.is_empty() || c.gemma.is_some() || !self.be.decode_multi_ready(c.head_dim) {
+            if caches.len() > 1 {
+                slow::note(
+                    "chats take turns, not one step together (head size {a}, {b} chats)",
+                    c.head_dim,
+                    caches.len(),
+                );
+            }
             return Ok(None);
         }
         let mut tables = Vec::with_capacity(self.layers.len());
@@ -2718,7 +2771,7 @@ impl<T: Wave> Model<T> {
         }
         let h = self.batch_hidden(batch, caches, ids)?;
         let mut out = self.be.scratch::<i32>(b)?;
-        if !self.be.try_head_argmax_rows(screen, self.head_w(), &h, b, &mut out)? {
+        if !self.be.try_head_argmax_rows(screen, self.head_weight(), &h, b, &mut out)? {
             // The step has run: its ids from the logits instead.
             let logits = self.batch_head(&h, b)?;
             return self.first_largest_rows(&logits, b).map(Some);
@@ -2926,6 +2979,11 @@ impl<T: Wave> Model<T> {
         // the caller's plain loop would otherwise run a second time.
         let screened = self.head_screen.get().is_some_and(Option::is_some);
         if self.embed_host.is_some() || !ops::tensor_cores() || !(screened || self.be.argmax_launch_ready()) {
+            slow::note(
+                "one chat waits out each step (width {a}, word table in the host's memory: {b})",
+                self.cfg.hidden,
+                usize::from(self.embed_host.is_some()),
+            );
             return Ok(None);
         }
         mylodon_kernels::profile::count("greedy_next", 1);
@@ -2983,6 +3041,11 @@ impl<T: Wave> Model<T> {
     pub fn greedy_launch_after(&self, cache: &mut KvCache<T>, id: u32) -> Result<Option<PendingId>, Error> {
         let screened = self.head_screen.get().is_some_and(Option::is_some);
         if self.embed_host.is_some() || !ops::tensor_cores() || !(screened || self.be.argmax_launch_ready()) {
+            slow::note(
+                "one chat waits out each step (width {a}, word table in the host's memory: {b})",
+                self.cfg.hidden,
+                usize::from(self.embed_host.is_some()),
+            );
             return Ok(None);
         }
         let id = i32::try_from(id).map_err(|_| Error::Geometry)?;
@@ -3264,7 +3327,7 @@ impl<T: Wave> Model<T> {
         let screen = if off || !room || !ops::tensor_cores() || self.head_codes.is_some() {
             None
         } else {
-            self.be.try_head_screen((c.vocab, c.hidden), self.head_w())?
+            self.be.try_head_screen((c.vocab, c.hidden), self.head_weight())?
         };
         let _ = self.head_screen.set(screen);
         Ok(())
@@ -3277,7 +3340,14 @@ impl<T: Wave> Model<T> {
     /// # Errors
     /// Device errors.
     fn screened_launch(&self, h: &Buffer<T>, m: usize, kept: &mut Option<Buffer<i32>>) -> Result<bool, Error> {
-        let Some(screen) = self.head_screen.get().and_then(Option::as_ref) else { return Ok(false) };
+        let Some(screen) = self.head_screen.get().and_then(Option::as_ref) else {
+            slow::note(
+                "a greedy pick from the full scores (vocabulary {a}, width {b})",
+                self.cfg.vocab,
+                self.cfg.hidden,
+            );
+            return Ok(false);
+        };
         let hidden = self.cfg.hidden;
         let mut own = None;
         // One row (a decode step's): it is all of `h`, used as it is (it was copied off-CUDA).
@@ -3290,7 +3360,7 @@ impl<T: Wave> Model<T> {
             self.be.copy(h, (m - 1) * hidden, b, 0, hidden)?;
             Part::Whole(&*b)
         };
-        self.be.try_head_argmax_launch(screen, self.head_w(), &row, kept)
+        self.be.try_head_argmax_launch(screen, self.head_weight(), &row, kept)
     }
 
     /// The scores of the last of the `m` final-normed rows `h`.

@@ -92,11 +92,16 @@ pub fn need_chunked(file: &[u8], max_seq: usize, chunked: bool) -> Result<Need, 
         let n = t.elements().ok_or_else(implausible)? as u64;
         let bytes = t.byte_len().unwrap_or(0) as u64;
         let held = match (t.name.as_str(), t.ty) {
-            // The embedding: expanded to bf16 on the card when it is also the head (tied); read
-            // on the host, row by row, when the file has its own head.
-            ("token_embd.weight", _) => {
+            // The embedding: when it is also the head (tied), its `Q6_K` blocks as the engine holds
+            // them, another type expanded to bf16; read on the host, row by row, when the file has
+            // its own head.
+            ("token_embd.weight", ty) => {
                 vocab = n / hidden.max(1);
-                if tied { n.checked_mul(2) } else { Some(0) }
+                match (tied, ty) {
+                    (false, _) => Some(0),
+                    (true, TYPE_Q6_K) if hidden <= 4096 && hidden.is_multiple_of(256) => (bytes / 210).checked_mul(224),
+                    (true, _) => n.checked_mul(2),
+                }
             }
             // An untied head: read from its own blocks where they are `Q4_K` / `Q6_K` (the
             // engine serves heads from their codes), else bf16 on the card.

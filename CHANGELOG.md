@@ -3,6 +3,20 @@
 Mylodon follows semantic versioning. Below 1.0, a minor release (0.x) may change the command line, the HTTP
 extensions or the library's API; a patch release (0.x.y) does not.
 
+## 0.1.2 - 2026-12-18
+
+- Faster: several chats at once in `Q5_K_M` and `Q8_0`, whose weights now take the products `Q4_K_M` had (#3).
+- Faster: Phi-3.5's chats share a step rather than take turns (#4; Gemma 3's still take turns).
+- Faster: long prompts on Phi-3.5 and Gemma 3, whose attention now runs on the tensor cores, Gemma's sliding
+  window included (#6).
+- Less card memory: a word table stored as `Q6_K` and shared with the output layer (most `Q4_K_M`, `Q5_K_M` and
+  `Q6_K` files) is read as the file holds it, not expanded beside it. The replies are the same (#7).
+- Fixed: a server could say it was up with more sessions than the card had room for, and then fail every request.
+  It now opens them first, with as many as fit, and an exact `--sessions` that does not fit is refused at startup.
+- Added: `/stats` lists what ran on a slower path than the engine has, and why (`slow_paths`).
+- Changed: replies in `Q5_K_M` and `Q8_0`, and from Phi-3.5 and Gemma 3, can differ from 0.1.1's, as these paths
+  round differently. Scores on 200 GSM8K questions are level.
+
 ## 0.1.1 - 2026-12-18
 
 - Fixed: with one session, a reply reran part of its prompt for every token. It hit every reply of a model with

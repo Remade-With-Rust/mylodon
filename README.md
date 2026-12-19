@@ -19,7 +19,7 @@ generated alone. No C toolchain, no Python, no CUDA toolkit: the GPU driver is l
 kernels are compiled in.
 
 ```sh
-cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.1.1 --locked mylodon-serve
+cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.1.2 --locked mylodon-serve
 mylodon serve Qwen3-4B-Q4_K_M.gguf --port 8080
 ```
 
@@ -47,12 +47,16 @@ better for tok/s and worse for ms.
 
 ### Where it stands
 
+Measured on v0.1.0. Since then v0.1.2 has made several chats faster in Q5_K_M and Q8_0 and on Phi-3.5, long
+prompts faster on Phi-3.5 and Gemma 3, and card memory smaller; the [changelog](CHANGELOG.md) has the list, and
+a new comparison will follow.
+
 - **Answers are as good:** GSM8K scores are level on every model (within 3 of 200), and every JSON-schema
   reply was valid, 300 of 300 on every model.
 - **Level on Qwen3-4B Q4_K_M and Llama 3.2 3B:** one chat at 0.92-0.96x of llama.cpp's speed, 8 and 16 chats at
   once level or ahead (Llama 3.2 3B: 1.04x at 8 chats, 1.02x at 16).
 - **Behind on many chats at once with Q5_K_M and Q8_0** (0.35x at 16 chats on Q5_K_M), and with Gemma 3 and
-  Phi-3.5, whose chats take turns in this release rather than share a step.
+  Phi-3.5, whose chats took turns rather than share a step (Gemma 3's still do).
 - **Behind on long prompts:** first token 1.2-1.5x slower from 512 tokens up, 2-5x on Gemma 3 and Phi-3.5.
 - **Behind on later agent turns:** a cached conversation is reused in 512-token blocks, so the second turn
   onwards starts 2.5-3.8x later than llama.cpp's.
@@ -136,7 +140,7 @@ output.
 - **The window is told, not guessed:** `/v1/models` carries `context_length`; a conversation past it is
   refused with `"code": "context_length_exceeded"`, never cut.
 - **`--sessions N`** replies at once, each with its own KV cache. Without it, 4, or as many as the card has
-  room for. Gemma 3's and Phi-3.5's replies take turns rather than share a step, so several chats are no faster than one; a
+  room for. Gemma 3's replies take turns rather than share a step, so several chats are no faster than one; a
   later turn reuses its conversation's cache in whole 512-token blocks (`--prefix-chunk`).
 
 ## Built to be depended on
@@ -156,7 +160,7 @@ patches. A program that uses the library repeats them in its own workspace:
 
 ```toml
 [dependencies]
-mylodon = { git = "https://github.com/Remade-With-Rust/mylodon", tag = "v0.1.1", features = ["cuda"] }
+mylodon = { git = "https://github.com/Remade-With-Rust/mylodon", tag = "v0.1.2", features = ["cuda"] }
 
 [patch.crates-io]
 serde_json = { git = "https://github.com/Remade-With-Rust/rusty_json_turbo", branch = "master" }

@@ -199,10 +199,11 @@ pub struct Pool<'m> {
 }
 
 impl<'m> Pool<'m> {
-    /// `slots` slots of `max_seq` positions each on `model`.
+    /// `slots` slots of `max_seq` positions each on `model`, or as many as the card has room for
+    /// ([`Self::slots`]), at least one.
     ///
     /// # Errors
-    /// A cache that cannot be made (memory, or a model that cannot step one), as text.
+    /// No cache at all (memory, or a model that cannot step one), as text; device errors.
     pub fn new(
         model: &'m Model<Bf16>,
         tokenizer: &'m HfTokenizer,
@@ -212,13 +213,21 @@ impl<'m> Pool<'m> {
     ) -> Result<Self, String> {
         let mut s = Vec::with_capacity(slots);
         for i in 0..slots {
-            let cache = model
-                .kv_cache(max_seq)
-                .map_err(|e| format!("cache {i}: {e}"))?
-                .ok_or_else(|| format!("cache {i}: this model cannot hold {slots} caches of {max_seq} positions"))?;
+            let Some(cache) = model.kv_cache(max_seq).map_err(|e| format!("cache {i}: {e}"))? else {
+                if i == 0 {
+                    return Err(format!("this model cannot hold a cache of {max_seq} positions"));
+                }
+                break;
+            };
             s.push(Slot { cache, encoder: Encoder::new(tokenizer), turn: None });
         }
         Ok(Self { model, tokenizer, chat, slots: s, max_seq, batch: None, logits: Vec::new(), lag: None })
+    }
+
+    /// How many replies it holds at once.
+    #[must_use]
+    pub fn slots(&self) -> usize {
+        self.slots.len()
     }
 
     /// Whether a slot is free for [`Self::admit`].

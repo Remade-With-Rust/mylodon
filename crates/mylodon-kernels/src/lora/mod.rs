@@ -19,8 +19,9 @@ use mylodon_core::Error;
 use mylodon_core::kernel::activation::Gate;
 use mylodon_core::kernel::rms_norm::Variant;
 
-use crate::backend::{Backend, Buffer, NormAfter};
+use crate::backend::{Backend, Buffer, NormAfter, TcKind};
 use crate::census::{LORA_MLP_FORWARD, LORA_QKV_FORWARD, LORA_W_FORWARD};
+use crate::kqmore::KqMore;
 use crate::ops::{gemm_nt, gemm_nt_lora};
 use crate::quant4::{Quant4Buffers, dequantize_4bit_on};
 use crate::wave1::{self, Wave};
@@ -234,10 +235,13 @@ impl<T: Wave> Linear<T> {
             // `Q4_K` and `Q6_K` on the batch-invariant tensor-core products at every token count a
             // step takes (each token's row the same bits however many).
             Weight::Kq4(q) if (m == 1 || m <= many) && paths & 1 != 0 => {
-                be.try_gemv_kq_tc(dims, (q.raw(), false), x, y)?
+                be.try_gemv_kq_tc(dims, (q.raw(), TcKind::Q4), x, y)?
             }
             Weight::Kq6(q) if (m == 1 || m <= many) && paths & 16 != 0 => {
-                be.try_gemv_kq_tc(dims, (q.raw(), true), x, y)?
+                be.try_gemv_kq_tc(dims, (q.raw(), TcKind::Q6), x, y)?
+            }
+            Weight::KqMore(q) if (m == 1 || m <= many) && paths & 64 != 0 => {
+                be.try_gemv_kq_tc(dims, (q.raw(), more_kind(q.kind())), x, y)?
             }
             // One token (a decode step): the warp-a-row products.
             Weight::Dense(w) if m == 1 && paths & 8 != 0 => be.try_gemv(one, w, x, y)?,
@@ -286,6 +290,18 @@ impl<T: Wave> Linear<T> {
         }
         if self.lora.is_none() && crate::ops::tensor_cores() && !products::holding() && self.served(be, m, x, y)? {
             return Ok(());
+        }
+        if self.lora.is_none()
+            && !products::holding()
+            && matches!(self.w, Weight::Kq4(_) | Weight::Kq6(_) | Weight::KqMore(_))
+            // Past the ceiling the expanded road is the measured choice, not a fall.
+            && m <= tiled_ceiling()
+        {
+            crate::slow::note(
+                "a compressed weight expanded whole for its product (width {a}, {b} tokens)",
+                self.in_f,
+                m,
+            );
         }
         if let (1, Weight::Quant(q), true, false) = (m, &self.w, crate::ops::tensor_cores(), products::holding()) {
             let dims = (self.out_f, self.in_f);
@@ -578,12 +594,30 @@ fn served_paths() -> u32 {
     127
 }
 
-/// `l`'s device blocks where it is a `Q6_K` (`six`) or `Q4_K` weight, for
-/// `Backend::try_gemv_kq_tc_group`.
-fn tc_raw<T: Wave>(l: &Linear<T>, six: bool) -> Option<&Buffer<i32>> {
-    match (&l.w, six) {
-        (Weight::Kq4(q), false) => Some(q.raw()),
-        (Weight::Kq6(q), true) => Some(q.raw()),
+/// `kind` as the tensor-core decode products name it.
+fn more_kind(kind: KqMore) -> TcKind {
+    match kind {
+        KqMore::Q5 => TcKind::Q5,
+        KqMore::Q8 => TcKind::Q8,
+    }
+}
+
+/// `l`'s format where the tensor-core decode products read it.
+fn tc_kind<T: Wave>(l: &Linear<T>) -> Option<TcKind> {
+    match &l.w {
+        Weight::Kq4(_) => Some(TcKind::Q4),
+        Weight::KqMore(q) => Some(more_kind(q.kind())),
+        Weight::Kq6(_) => Some(TcKind::Q6),
+        _ => None,
+    }
+}
+
+/// `l`'s device blocks where it is a `kind` weight, for `Backend::try_gemv_kq_tc_group`.
+fn tc_raw<T: Wave>(l: &Linear<T>, kind: TcKind) -> Option<&Buffer<i32>> {
+    match (&l.w, kind) {
+        (Weight::Kq4(q), TcKind::Q4) => Some(q.raw()),
+        (Weight::KqMore(q), _) if more_kind(q.kind()) == kind => Some(q.raw()),
+        (Weight::Kq6(q), TcKind::Q6) => Some(q.raw()),
         _ => None,
     }
 }
@@ -608,20 +642,20 @@ fn decode_grouped<T: Wave>(
         && parts.iter().all(|p| p.0.lora.is_none() && p.2 == 0 && p.0.in_f == k)
     {
         let raw = tc_raw::<T>;
-        let six = matches!(parts.first().map(|p| &p.0.w), Some(Weight::Kq6(_)));
-        let tc = (m, k, six);
+        let Some(kind) = parts.first().and_then(|p| tc_kind(p.0)) else { return Ok(false) };
+        let tc = (m, k, kind);
         // The groups in an array of their own length (no vector a step).
         return match parts {
             [p0] => {
-                let Some(r0) = raw(p0.0, six) else { return Ok(false) };
+                let Some(r0) = raw(p0.0, kind) else { return Ok(false) };
                 be.try_gemv_kq_tc_group(tc, x, &mut [(r0, &mut *p0.1, p0.0.out_f)])
             }
             [p0, p1] => {
-                let (Some(r0), Some(r1)) = (raw(p0.0, six), raw(p1.0, six)) else { return Ok(false) };
+                let (Some(r0), Some(r1)) = (raw(p0.0, kind), raw(p1.0, kind)) else { return Ok(false) };
                 be.try_gemv_kq_tc_group(tc, x, &mut [(r0, &mut *p0.1, p0.0.out_f), (r1, &mut *p1.1, p1.0.out_f)])
             }
             [p0, p1, p2] => {
-                let (Some(r0), Some(r1), Some(r2)) = (raw(p0.0, six), raw(p1.0, six), raw(p2.0, six)) else {
+                let (Some(r0), Some(r1), Some(r2)) = (raw(p0.0, kind), raw(p1.0, kind), raw(p2.0, kind)) else {
                     return Ok(false);
                 };
                 be.try_gemv_kq_tc_group(

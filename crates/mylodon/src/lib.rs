@@ -486,6 +486,7 @@ impl Model {
                 .collect::<Result<_, _>>()
                 .map_err(|e| format!("{}: {e}", gguf.display()))?
         };
+        let fewer = options.fewer_sessions;
         let (budget, file) = (options.gpu_memory, gguf.file_name().map(|n| n.to_string_lossy().into_owned()));
         let (jobs, inbox) = channel::<Job>();
         let (ready, opened) = channel::<Result<Memory, String>>();
@@ -512,7 +513,7 @@ impl Model {
                     }
                 };
                 let taken_at_open = free_at_open.saturating_sub(gpu_free().unwrap_or(free_at_open));
-                let _ = ready.send(Ok(Memory {
+                let memory = Memory {
                     card: card.name.clone(),
                     capability: card.capability,
                     total: card.total as u64,
@@ -520,12 +521,13 @@ impl Model {
                     need,
                     taken_at_open,
                     sessions,
-                }));
+                };
                 let mut constraints = Constraints::new(session.token_bytes(), dir.clone());
                 if sessions > 1 {
-                    run_pool(&mut session, sessions, &inbox, &count, &mut constraints);
+                    run_pool(&mut session, (memory, fewer), &ready, &inbox, &count, &mut constraints);
                     return;
                 }
+                let _ = ready.send(Ok(memory));
                 // One reply at a time, in the order asked, until every handle is dropped.
                 for Job { request, mut events, cancel: flag } in inbox {
                     count.store(0, Ordering::Relaxed);
@@ -742,6 +744,14 @@ pub fn gpu_own_bytes() -> Option<(u64, u64)> {
 #[must_use]
 pub fn prefix_chunk() -> Option<usize> {
     mylodon_models::qlora::prefix_chunk()
+}
+
+/// What has run on a slower path than the engine has since this process started, and why, with how
+/// often: a model whose shapes or formats a fast path does not take gives the same answers slowly, and
+/// this is where that shows (`/stats`, `slow_paths`).
+#[must_use]
+pub fn slow_paths() -> Vec<(String, u64)> {
+    mylodon_kernels::slow::report()
 }
 
 /// What the several-replies engine has done since this process started (its admissions, prefills
@@ -972,21 +982,34 @@ fn answer_pooled(session: &mut GpuSession, job: Job, generated: &Arc<AtomicUsize
 
 fn run_pool(
     session: &mut GpuSession,
-    slots: usize,
+    (mut memory, fewer): (Memory, bool),
+    ready: &Sender<Result<Memory, String>>,
     inbox: &Receiver<Job>,
     generated: &Arc<AtomicUsize>,
     constraints: &mut Constraints,
 ) {
     use std::sync::mpsc::TryRecvError;
-    let mut pool = match session.pool(slots) {
+    // The caches opened before the model is called ready: the estimate that chose how many can be
+    // short of what the card takes, and then every request failed on a server that said it was up.
+    let asked = memory.sessions;
+    let mut pool = match session.pool(asked) {
         Ok(p) => p,
         Err(why) => {
-            for mut job in inbox {
-                (job.events)(Event::Failed(why.clone()));
-            }
+            let _ = ready.send(Err(why));
             return;
         }
     };
+    let slots = pool.slots();
+    if slots < asked && !fewer {
+        let _ = ready.send(Err(format!(
+            "the card has room for {slots} session{} of this length, not {asked}: ask for {slots} (`--sessions`), for \
+             fewer positions (`--max-seq`), or close other programs using the GPU",
+            if slots == 1 { "" } else { "s" }
+        )));
+        return;
+    }
+    memory.sessions = slots;
+    let _ = ready.send(Ok(memory));
     let mut open = true;
     loop {
         while open && pool.has_room() {

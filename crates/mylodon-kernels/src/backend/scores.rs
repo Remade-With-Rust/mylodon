@@ -77,6 +77,44 @@ impl Backend {
         Ok(true)
     }
 
+    /// [`Self::cuda_scores_dense`]'s scores, bit for bit, from the `Q6_K` blocks `raw` the dense head
+    /// was expanded from (`head_kq6_mr2_f32`: each weight rounded as that expansion rounds it), where
+    /// [`Self::cuda_scores_q6`] multiplies the unrounded weights. `k % 256 == 0`.
+    ///
+    /// # Errors
+    /// As [`Self::cuda_scores_dense`].
+    pub(super) fn cuda_scores_table<T: Word + Element>(
+        &self,
+        (m, n, k): (usize, usize, usize),
+        raw: &Buffer<i32>,
+        x: &Buffer<T>,
+        y: &mut Buffer<f32>,
+    ) -> Result<bool, Error> {
+        let Backend::Cuda(dev) = self else { return Ok(false) };
+        let Some([_, _, func, _]) = dev.tc_table_kq6().filter(|_| crate::ops::tensor_cores()) else {
+            return Ok(false);
+        };
+        if <T as Element>::NAME != "bf16" || m == 0 || n == 0 || k == 0 || !k.is_multiple_of(256) {
+            return Ok(false);
+        }
+        if raw.len() != n * k / 256 * 56 || x.len() < m * k || y.len() < m * n {
+            return Err(Error::ShapeMismatch);
+        }
+        let (wa, xa, ya) = (cuda_addr(dev, raw)?, cuda_addr(dev, x)?, cuda_addr(dev, y)?);
+        let (nn, kk) = (u(n)?, u(k)?);
+        for t in (0..m).step_by(16) {
+            let mm = u((m - t).min(16))?;
+            // Token `t`'s rows: `x` two bytes an element, `y` four.
+            let (xt, yt) = (xa + (t * k * 2) as u64, ya + (t * n * 4) as u64);
+            timed(dev, GEMV_TC, &mut || {
+                let mut l = crate::cuda::Launch::new(dev.stream(), func);
+                l.arg(&wa).arg(&xt).arg(&yt).arg(&nn).arg(&kk).arg(&mm);
+                go(l, nn.div_ceil(8), 128)
+            })?;
+        }
+        Ok(true)
+    }
+
     /// [`Self::cuda_scores_dense`] for a `Q6_K` head's codes `raw`, any `m`: sixteen, eight and
     /// four tokens a launch, the rest one by one. `k % 128 == 0`.
     ///

@@ -290,7 +290,9 @@ pub const GEMM_TC_LAY: [(&str, (usize, usize)); 7] = [
 
 /// Fast mode's tensor-core flash attention: forward, `dQ`, `dK` / `dV`, each for head dimensions 64
 /// and 128; the shared-memory forms; and the forward of a cache extension (`attn_tc_fwdx_*`).
-pub const ATTN_TC: [&str; 14] = [
+/// Dimension 96 (Phi-3.5) has the two shared-memory forwards alone, 256 (Gemma 3) one windowed
+/// extension that also runs a whole prompt.
+pub const ATTN_TC: [&str; 17] = [
     "attn_tc_fwd_d64",
     "attn_tc_fwd_d128",
     "attn_tc_bwd_dq_d64",
@@ -305,6 +307,9 @@ pub const ATTN_TC: [&str; 14] = [
     "attn_tc_bwd_dkvs_d128",
     "attn_tc_fwdx_d64",
     "attn_tc_fwdx_d128",
+    "attn_tc_fwds_d96",
+    "attn_tc_fwdx_d96",
+    "attn_tc_fwdx_d256",
 ];
 
 /// Fast mode's element-wise kernels: `RMSNorm` forward (with the residual add) and backward,
@@ -327,7 +332,7 @@ pub const ELEM_TC: [&str; 9] = [
 pub const H16_TC: [&str; 3] = ["gemm_tc_f16_blk_w64", "gemm_tc_f16_blk_nn_w64_ab_rs", "cvt_bf16_f16"];
 
 /// The 4-bit forward's 128-register twin, its grouped form, and the adapters' scatter.
-pub const MORE_TC: [&str; 123] = [
+pub const MORE_TC: [&str; 138] = [
     "gemm_tc_q4_tail_r128",
     "gemm_tc_q4_group",
     "scatter_u16",
@@ -451,12 +456,27 @@ pub const MORE_TC: [&str; 123] = [
     "gemv_kq6_m4r4_f32",
     "gemv_kq6_m8r4_f32",
     "gemv_kq6_m16r2_f32",
+    "gemv_kq5_tc8",
+    "gemv_kq5_tc16",
+    "gemv_kq5_tc8_g3",
+    "gemv_kq5_tc16_g3",
+    "gemv_kq5_tc16w",
+    "gemv_kq5_tc16w_g3",
+    "attn_decode_multi_pad_bf16",
+    "gemv_kq8_tc8",
+    "gemv_kq8_tc16w",
+    "gemv_kq8_tc8_g3",
+    "gemv_kq8_tc16w_g3",
+    "head_q8_prepare_kq6",
+    "head_q8_verify_kq6",
+    "head_kq6_mr2_f32",
+    "embed_kq6",
 ];
 
 /// How many warp tiles a split [`GEMM_TC_LAY`] launch may have: one arrival counter each.
 pub const TC_SPLIT_TILES: usize = 4096;
 
-use crate::backend::TcLayout;
+use crate::backend::{TcKind, TcLayout};
 
 /// Name of the `RMSNorm` `f32` entry in both modules.
 pub const RMS_NORM_FORWARD_F32: &str = "rms_norm_forward_f32";
@@ -590,7 +610,7 @@ pub struct Device {
     /// ([`TC_SPLIT_TILES`] words, zero between launches: each tile's last block resets its own).
     tc_lay: Option<([Option<Kernel>; 7], CudaSlice<u32>)>,
     /// The [`ATTN_TC`] entries, from the same module.
-    tc_attn: [Option<Kernel>; 14],
+    tc_attn: [Option<Kernel>; 17],
     /// `gemm_tc_bf16_tail`: the 32 × 64 entry with a rank-16 tail (`LoRA`'s term in the product).
     tc_tail: Option<Kernel>,
     /// `gemm_tc_q4_tail`: the same with `B` the 4-bit weight, expanded in registers.
@@ -604,7 +624,7 @@ pub struct Device {
     tc_q4_group: Option<Kernel>,
     /// `scatter_u16` (one packed buffer into many: the adapters' refresh), `gather_u16` (many
     /// into one: a backward's gradients), `argmax_bf16` (greedy decoding's next token).
-    tc_util: [Option<Kernel>; 121],
+    tc_util: [Option<Kernel>; 136],
     /// `gemm_tc_bf16_split`: the 32 x 64 entry with `K` split across blocks.
     tc_split: Option<Kernel>,
     /// `gemm_tc_bf16_blk`: 128 x 128 block tiles, both operands through shared memory.
@@ -1289,6 +1309,9 @@ impl Device {
 
     /// The shared-memory forward for head dimension `d` (`attn_tc_fwds_*`), when the module has it.
     pub(crate) fn tc_attn_s(&self, d: usize) -> Option<&Kernel> {
+        if d == 96 {
+            return self.tc_attn[14].as_ref();
+        }
         let i = attn_dim(d)?;
         self.tc_attn[6 + i].as_ref()
     }
@@ -1296,8 +1319,16 @@ impl Device {
     /// The cache extension's attention entry for head dimension `d` (`attn_tc_fwdx_*`), when the
     /// module has it.
     pub(crate) fn tc_attn_x(&self, d: usize) -> Option<&Kernel> {
+        if d == 96 {
+            return self.tc_attn[15].as_ref();
+        }
         let i = attn_dim(d)?;
         self.tc_attn[12 + i].as_ref()
+    }
+
+    /// The windowed attention for head dimension 256 (`attn_tc_fwdx_d256`), when the module has it.
+    pub(crate) fn tc_attn_window(&self) -> Option<&Kernel> {
+        self.tc_attn[16].as_ref()
     }
 
     /// `gemm_tc_bf16_tail` and its warp tile, when the module has it.
@@ -1416,6 +1447,13 @@ impl Device {
         })
     }
 
+    /// A tied word table read from its `Q6_K` blocks: `head_q8_prepare_kq6`, `head_q8_verify_kq6`,
+    /// `head_kq6_mr2_f32` and `embed_kq6`, when the module has all four.
+    pub(crate) fn tc_table_kq6(&self) -> Option<[&Kernel; 4]> {
+        let f = |i: usize| self.tc_util[132 + i].as_ref();
+        Some([f(0)?, f(1)?, f(2)?, f(3)?])
+    }
+
     /// `embed_u16` (the embedding lookup a 16-byte vector a thread), when the module has it.
     pub(crate) fn tc_embed(&self) -> Option<&Kernel> {
         self.tc_util[37].as_ref()
@@ -1496,10 +1534,14 @@ impl Device {
         self.tc_util[3].as_ref()
     }
 
-    /// The `attn_decode_multi_bf16` entry (one decode step's attention for several sessions), when
-    /// the module has it.
-    pub(crate) fn tc_decode_multi(&self) -> Option<&Kernel> {
-        self.tc_util[79].as_ref()
+    /// One decode step's attention for several sessions of heads `d` wide: `attn_decode_multi_bf16`,
+    /// or its padded twin where [`Self::decode_entry`] takes the padded entry; `None` for a width
+    /// neither runs or a module without them.
+    pub(crate) fn decode_multi_entry(&self, d: usize) -> Option<&Kernel> {
+        if d == 0 || d > 128 || !d.is_multiple_of(8) {
+            return None;
+        }
+        self.tc_util[if 32_usize.is_multiple_of(d / 8) { 79 } else { 127 }].as_ref()
     }
 
     /// The `rope_tc_rows` entry (a decode step's rope, each row at its session's position).
@@ -1512,24 +1554,40 @@ impl Device {
         self.tc_util[81].as_ref()
     }
 
-    /// The batch-invariant tensor-core `Q4_K` (`six` false) or `Q6_K` decode products for up to 8
-    /// and 16 tokens (`gemv_kq{4,6}_tc{8,16}`), when the module has them.
-    pub(crate) fn tc_kq_tc(&self, six: bool) -> Option<[&Kernel; 2]> {
-        let at = if six { 101 } else { 99 };
+    /// The batch-invariant tensor-core decode products of `kind` for up to 8 and 16 tokens
+    /// (`gemv_kq{4,5,6,8}_tc{8,16}`), when the module has them.
+    pub(crate) fn tc_kq_tc(&self, kind: TcKind) -> Option<[&Kernel; 2]> {
+        let at = match kind {
+            TcKind::Q4 => 99,
+            TcKind::Q5 => 121,
+            TcKind::Q6 => 101,
+            TcKind::Q8 => 128,
+        };
         Some([self.tc_util[at].as_ref()?, self.tc_util[at + 1].as_ref()?])
     }
 
-    /// The 16-token `Q4_K` (`six` false) or `Q6_K` products on 256 threads, a half of the block for
-    /// each 8 tokens (`gemv_kq{4,6}_tc16w`, `_g3`), when the module has them.
-    pub(crate) fn tc_kq_split(&self, six: bool) -> Option<[&Kernel; 2]> {
-        let at = if six { 112 } else { 109 };
+    /// The 16-token products of `kind` on 256 threads, a half of the block for each 8 tokens
+    /// (`gemv_kq{4,5,6,8}_tc16w`, `_g3`), when the module has them.
+    pub(crate) fn tc_kq_split(&self, kind: TcKind) -> Option<[&Kernel; 2]> {
+        let at = match kind {
+            TcKind::Q4 => 109,
+            TcKind::Q5 => 125,
+            TcKind::Q6 => 112,
+            // Its products for 8 and 16 tokens are already split (`tc_kq_tc`).
+            TcKind::Q8 => return None,
+        };
         Some([self.tc_util[at].as_ref()?, self.tc_util[at + 1].as_ref()?])
     }
 
     /// [`Self::tc_kq_tc`] for up to three weights of one input in one launch
-    /// (`gemv_kq{4,6}_tc{8,16}_g3`).
-    pub(crate) fn tc_kq_tc_g3(&self, six: bool) -> Option<[&Kernel; 2]> {
-        let at = if six { 105 } else { 103 };
+    /// (`gemv_kq{4,5,6,8}_tc{8,16}_g3`).
+    pub(crate) fn tc_kq_tc_g3(&self, kind: TcKind) -> Option<[&Kernel; 2]> {
+        let at = match kind {
+            TcKind::Q4 => 103,
+            TcKind::Q5 => 123,
+            TcKind::Q6 => 105,
+            TcKind::Q8 => 130,
+        };
         Some([self.tc_util[at].as_ref()?, self.tc_util[at + 1].as_ref()?])
     }
 

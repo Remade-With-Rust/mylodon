@@ -141,6 +141,7 @@ fn stats_json() -> Value {
         "steps": p.steps,
         "step_rows": p.step_rows,
         "step_ns": p.step_ns,
+        "slow_paths": crate::slow_paths().into_iter().map(|(path, n)| json!({"path": path, "count": n})).collect::<Vec<_>>(),
     })
 }
 

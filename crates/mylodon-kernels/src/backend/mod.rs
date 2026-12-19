@@ -712,6 +712,79 @@ pub enum Backend {
     Cuda(&'static crate::cuda::Device),
 }
 
+/// A head's weight `[vocab, hidden]` as the greedy screen and the scores read it. Either way the same
+/// values, so the same screen, ids and scores.
+#[derive(Clone, Copy)]
+pub enum HeadWeight<'a, T: Word> {
+    /// Its `bf16` table.
+    Dense(&'a Buffer<T>),
+    /// Its `Q6_K` blocks as the device holds them ([`crate::kq6::Kq6Buffers::raw`]), each weight
+    /// rounded to `bf16` as the table's expansion rounds it. CUDA; `hidden` a multiple of 256.
+    Kq6(&'a Buffer<i32>),
+}
+
+impl<'a, T: Word> From<&'a Buffer<T>> for HeadWeight<'a, T> {
+    fn from(w: &'a Buffer<T>) -> Self {
+        Self::Dense(w)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<T: Word + Element> HeadWeight<'_, T> {
+    /// Whether it holds exactly `[n, k]` in a form the kernels read.
+    fn holds(&self, n: usize, k: usize) -> bool {
+        match self {
+            Self::Dense(w) => w.len() == n * k,
+            Self::Kq6(raw) => k.is_multiple_of(256) && raw.len() == n * k / 256 * 56,
+        }
+    }
+
+    /// Its device address.
+    fn addr(&self, dev: &crate::cuda::Device) -> Result<u64, Error> {
+        match self {
+            Self::Dense(w) => cuda_addr(dev, w),
+            Self::Kq6(raw) => cuda_addr(dev, raw),
+        }
+    }
+}
+
+/// The weight formats the batch-invariant tensor-core decode products read
+/// ([`Backend::try_gemv_kq_tc`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcKind {
+    /// llama.cpp's `Q4_K`.
+    Q4,
+    /// `Q5_K`.
+    Q5,
+    /// `Q6_K`, re-laid on 56 words a block.
+    Q6,
+    /// `Q8_0`, re-laid on 9 words a block of 32.
+    Q8,
+}
+
+impl TcKind {
+    /// Device words 256 weights take.
+    #[must_use]
+    pub fn words(self) -> usize {
+        match self {
+            Self::Q4 => 36,
+            Self::Q5 => 44,
+            Self::Q6 => 56,
+            Self::Q8 => 72,
+        }
+    }
+
+    /// Threads a block of its products takes for up to 8 tokens and up to 16 (where not split onto
+    /// 256: `Device::tc_kq_split`).
+    #[cfg(feature = "cuda")]
+    fn threads(self) -> (u32, u32) {
+        match self {
+            Self::Q4 | Self::Q5 | Self::Q6 => (128, 128),
+            Self::Q8 => (256, 512),
+        }
+    }
+}
+
 impl Backend {
     /// Open the backend for `lowering` (device 0).
     ///
@@ -1630,7 +1703,7 @@ impl Backend {
     /// Fast mode's flash attention forward on the tensor cores: `out` and `lse` as the
     /// bit-identical kernel defines them, to tolerance. `Ok(false)`, having done nothing, when this
     /// backend cannot take it (not CUDA, no `sm_80` module, not `bf16`, a head dimension other than
-    /// 64 or 128, more than 32 query heads per key / value head). One sequence, no window, no
+    /// 64, 96 or 128, more than 32 query heads per key / value head). One sequence, no window, no
     /// softcap: the caller's to check.
     ///
     /// # Errors
@@ -1662,7 +1735,9 @@ impl Backend {
             {
                 return Ok(false);
             }
-            let Some(func) = dev.tc_attn(d) else { return Ok(false) };
+            if dev.tc_attn(d).is_none() && dev.tc_attn_s(d).is_none() {
+                return Ok(false);
+            }
             if q.len() < tokens * heads * d
                 || k.len() < tokens * kv_heads * d
                 || v.len() < tokens * kv_heads * d
@@ -1689,10 +1764,14 @@ impl Backend {
             // Else the register entry, a warp a head: `hb` heads a block, the most dividing the group
             // that fit (at `d = 64` / 128 its 172 / 238 registers hold 352 / 256 threads: a group of
             // 16 at `d = 64` takes two blocks of 8, where the one block of 512 was refused).
-            let hb = (1..=group).rev().find(|&hb| group.is_multiple_of(hb) && fits(func, 32 * hb)).unwrap_or(1);
-            let (func, grid, block) = match shared {
-                Some((f, qt)) => (f, (u(per.div_ceil(16 * qt))?, u(kv_heads)?, z), u(32 * qt * group)?),
-                None => (func, (u(per.div_ceil(16))?, u(heads / hb)?, z), u(32 * hb)?),
+            let (func, grid, block) = match (shared, dev.tc_attn(d)) {
+                (Some((f, qt)), _) => (f, (u(per.div_ceil(16 * qt))?, u(kv_heads)?, z), u(32 * qt * group)?),
+                (None, Some(func)) => {
+                    let hb = (1..=group).rev().find(|&hb| group.is_multiple_of(hb) && fits(func, 32 * hb)).unwrap_or(1);
+                    (func, (u(per.div_ceil(16))?, u(heads / hb)?, z), u(32 * hb)?)
+                }
+                // No register entry at this width (96), and too many heads a key head for the shared one.
+                (None, None) => return Ok(false),
             };
             let (tu, hu, ku, causal) = (u(per)?, u(heads)?, u(kv_heads)?, u32::from(causal));
             let mut run = || {
@@ -1705,6 +1784,67 @@ impl Backend {
             } else {
                 run()?;
             }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// [`Self::try_attn_tc_ext`] for heads 256 wide (Gemma 3: `attn_tc_fwdx_d256`) with a sliding
+    /// `window` (0: none): each query sees its own last `window` keys. With `past` 0 it is a whole
+    /// causal prompt's attention. `Ok(false)`, having done nothing, where it does not run.
+    ///
+    /// # Errors
+    /// As [`Self::try_attn_tc_ext`].
+    #[allow(unused_variables, clippy::too_many_arguments, reason = "the CPU-only build has no tensor cores")]
+    pub fn try_attn_tc_window<T: Word + Element>(
+        &self,
+        (tokens, past): (usize, usize),
+        (heads, kv_heads, d): (usize, usize, usize),
+        (scale, window): (f32, usize),
+        q: &Buffer<T>,
+        (k, v): (&Buffer<T>, &Buffer<T>),
+        out: &mut Buffer<T>,
+        lse: &mut Buffer<f32>,
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            if <T as Element>::NAME != "bf16"
+                || d != 256
+                || tokens == 0
+                || kv_heads == 0
+                || !heads.is_multiple_of(kv_heads)
+            {
+                return Ok(false);
+            }
+            let Some(func) = dev.tc_attn_window() else { return Ok(false) };
+            // Two warps a head's 16-query tile.
+            let group = heads / kv_heads;
+            let Some(qt) = [4, 2, 1].into_iter().find(|&qt| 64 * qt * group <= 1024 && fits(func, 64 * qt * group))
+            else {
+                return Ok(false);
+            };
+            let keys = past + tokens;
+            if q.len() < tokens * heads * d
+                || k.len() < keys * kv_heads * d
+                || v.len() < keys * kv_heads * d
+                || out.len() < tokens * heads * d
+                || lse.len() < tokens * heads
+            {
+                return Err(Error::ShapeMismatch);
+            }
+            let (Store::Cuda(sq), Store::Cuda(sk), Store::Cuda(sv), Store::Cuda(so), Store::Cuda(sl)) =
+                (&q.store, &k.store, &v.store, &mut out.store, &mut lse.store)
+            else {
+                return Err(Error::LoweringUnavailable);
+            };
+            let (tu, hu, ku, pu, wu) = (u(tokens)?, u(heads)?, u(kv_heads)?, u(past)?, u(window)?);
+            let (grid, block) = ((u(tokens.div_ceil(16 * qt))?, ku), u(64 * qt * group)?);
+            timed(dev, mylodon_core::kernel::row::ATTN_FWD, &mut || {
+                let mut l = crate::cuda::Launch::new(dev.stream(), func);
+                l.arg(sq).arg(sk).arg(sv).arg(&mut *so).arg(&mut *sl);
+                l.arg(&tu).arg(&hu).arg(&ku).arg(&scale).arg(&pu).arg(&wu);
+                go_xy(l, grid, block)
+            })?;
             return Ok(true);
         }
         Ok(false)
@@ -2189,6 +2329,41 @@ impl Backend {
         Ok(false)
     }
 
+    /// [`Self::try_embed`] from a table held as its `Q6_K` blocks: the rows of its `bf16`
+    /// expansion, bit for bit. `Ok(false)`, having done nothing, off CUDA, without the entry, not
+    /// `bf16`, or for a width not a multiple of 256.
+    ///
+    /// # Errors
+    /// [`Error::ShapeMismatch`] if `out` is short, [`Error::Device`] if the launch is refused.
+    #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
+    pub fn try_embed_kq6<T: Word + Element>(
+        &self,
+        hidden: usize,
+        ids: &Buffer<i32>,
+        raw: &Buffer<i32>,
+        out: &mut Buffer<T>,
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            let Some([.., func]) = dev.tc_table_kq6() else { return Ok(false) };
+            if <T as Element>::NAME != "bf16" || hidden == 0 || !hidden.is_multiple_of(256) || ids.is_empty() {
+                return Ok(false);
+            }
+            if out.len() < ids.len() * hidden {
+                return Err(Error::ShapeMismatch);
+            }
+            let (Store::Cuda(si), Store::Cuda(st), Store::Cuda(so)) = (&ids.store, &raw.store, &mut out.store) else {
+                return Err(Error::LoweringUnavailable);
+            };
+            let (rows, h) = (u(raw.len() / 56 / (hidden / 256))?, u(hidden)?);
+            let mut l = crate::cuda::Launch::new(dev.stream(), func);
+            l.arg(si).arg(st).arg(so).arg(&rows).arg(&h);
+            go_xy(l, (u(hidden.div_ceil(2048))?, u(ids.len())?), 256)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// The first largest of `x`'s `bf16` values on the device, as `elementwise::argmax`:
     /// `Ok(None)`, having done nothing, unless CUDA with the entry and `bf16`.
     ///
@@ -2297,19 +2472,27 @@ impl Backend {
     /// # Errors
     /// [`Error::Device`] if an allocation or the launch is refused.
     #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
-    pub fn try_head_screen<T: Word + Element>(
+    pub fn try_head_screen<'a, T: Word + Element + 'a>(
         &self,
         (n, k): (usize, usize),
-        w: &Buffer<T>,
+        w: impl Into<HeadWeight<'a, T>>,
     ) -> Result<Option<HeadScreen>, Error> {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
             let Some((prep, _, _)) = dev.tc_head_q8() else { return Ok(None) };
+            let w: HeadWeight<'_, T> = w.into();
+            let prep = match w {
+                HeadWeight::Dense(_) => prep,
+                HeadWeight::Kq6(_) => {
+                    let Some([f, ..]) = dev.tc_table_kq6() else { return Ok(None) };
+                    f
+                }
+            };
             if <T as Element>::NAME != "bf16"
                 || n == 0
                 || k % 16 != 0
                 || k > 4096
-                || w.len() != n * k
+                || !w.holds(n, k)
                 || n * k > u32::MAX as usize
             {
                 return Ok(None);
@@ -2317,14 +2500,14 @@ impl Backend {
             // The kernel writes every word of all three: no zero fill.
             let (mut q, mut sc, mut bc) =
                 (self.scratch::<i32>(n * k / 4)?, self.scratch::<f32>(n)?, self.scratch::<f32>(n)?);
-            let (Store::Cuda(sw), Store::Cuda(sq), Store::Cuda(ss), Store::Cuda(sb)) =
-                (&w.store, &mut q.store, &mut sc.store, &mut bc.store)
+            let wa = w.addr(dev)?;
+            let (Store::Cuda(sq), Store::Cuda(ss), Store::Cuda(sb)) = (&mut q.store, &mut sc.store, &mut bc.store)
             else {
                 return Err(Error::LoweringUnavailable);
             };
             let (nn, kk) = (u(n)?, u(k)?);
             let mut l = crate::cuda::Launch::new(dev.stream(), prep);
-            l.arg(sw).arg(&nn).arg(&kk).arg(sq).arg(ss).arg(sb);
+            l.arg(&wa).arg(&nn).arg(&kk).arg(sq).arg(ss).arg(sb);
             go(l, nn.div_ceil(4), 128)?;
             return Ok(Some(HeadScreen { q, sc, bc, rows: n, cols: k }));
         }
@@ -2341,16 +2524,16 @@ impl Backend {
     /// # Errors
     /// As [`Self::try_argmax`].
     #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
-    pub fn try_head_argmax_launch<T: Word + Element>(
+    pub fn try_head_argmax_launch<'a, T: Word + Element + 'a>(
         &self,
         screen: &HeadScreen,
-        w: &Buffer<T>,
+        w: impl Into<HeadWeight<'a, T>>,
         x: &Buffer<T>,
         kept: &mut Option<Buffer<i32>>,
     ) -> Result<bool, Error> {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
-            return Ok(self.head_screened(dev, screen, w, x, kept)?.is_some());
+            return Ok(self.head_screened(dev, screen, w.into(), x, kept)?.is_some());
         }
         Ok(false)
     }
@@ -2364,10 +2547,10 @@ impl Backend {
     /// # Errors
     /// [`Error::ShapeMismatch`] if `x` or `out` is short; as [`Self::try_argmax`].
     #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
-    pub fn try_head_argmax_rows<T: Word + Element>(
+    pub fn try_head_argmax_rows<'a, T: Word + Element + 'a>(
         &self,
         screen: &HeadScreen,
-        w: &Buffer<T>,
+        w: impl Into<HeadWeight<'a, T>>,
         x: &Buffer<T>,
         m: usize,
         out: &mut Buffer<i32>,
@@ -2377,9 +2560,10 @@ impl Backend {
             let Some((scr, ver)) = dev.tc_head_q8_m() else {
                 return Ok(false);
             };
+            let w: HeadWeight<'_, T> = w.into();
+            let Some(ver) = verify_entry(dev, &w, ver) else { return Ok(false) };
             let (n, k) = (screen.rows, screen.cols);
-            if <T as Element>::NAME != "bf16" || !(1..=16).contains(&m) || w.len() != n * k || n * m > u32::MAX as usize
-            {
+            if <T as Element>::NAME != "bf16" || !(1..=16).contains(&m) || !w.holds(n, k) || n * m > u32::MAX as usize {
                 return Ok(false);
             }
             if x.len() < m * k || out.len() < m {
@@ -2448,13 +2632,14 @@ impl Backend {
                     })?;
                 }
             }
-            let (Store::Cuda(sw), Store::Cuda(sx), Store::Cuda(sh), Store::Cuda(so), Store::Cuda(sk)) =
-                (&w.store, &x.store, &hi.store, &mut out.store, &mut work.store)
+            let wa = w.addr(dev)?;
+            let (Store::Cuda(sx), Store::Cuda(sh), Store::Cuda(so), Store::Cuda(sk)) =
+                (&x.store, &hi.store, &mut out.store, &mut work.store)
             else {
                 return Err(Error::LoweringUnavailable);
             };
             let mut l = crate::cuda::Launch::new(dev.stream(), ver);
-            l.arg(sw).arg(sx).arg(sh).arg(&nn).arg(&kk).arg(so).arg(sk);
+            l.arg(&wa).arg(sx).arg(sh).arg(&nn).arg(&kk).arg(so).arg(sk);
             go_xy(l, (vblocks, mm), 256)?;
             return Ok(true);
         }
@@ -2468,13 +2653,14 @@ impl Backend {
         self,
         dev: &crate::cuda::Device,
         screen: &HeadScreen,
-        w: &Buffer<T>,
+        w: HeadWeight<'_, T>,
         x: &Buffer<T>,
         kept: &mut Option<Buffer<i32>>,
     ) -> Result<Option<Buffer<i32>>, Error> {
         let Some((_, scr, ver)) = dev.tc_head_q8() else { return Ok(None) };
+            let Some(ver) = verify_entry(dev, &w, ver) else { return Ok(None) };
             let (n, k) = (screen.rows, screen.cols);
-            if <T as Element>::NAME != "bf16" || x.len() != k || w.len() != n * k {
+            if <T as Element>::NAME != "bf16" || x.len() != k || !w.holds(n, k) {
                 return Ok(None);
             }
             if kept.as_ref().is_none_or(|b| b.len() != 1) {
@@ -2504,13 +2690,14 @@ impl Backend {
                 l.arg(sq).arg(ss).arg(sb).arg(sx).arg(&nn).arg(&kk).arg(sh).arg(sw);
                 go(l, blocks, 256)?;
             }
-            let (Store::Cuda(sw), Store::Cuda(sx), Store::Cuda(sh), Store::Cuda(so), Store::Cuda(sk)) =
-                (&w.store, &x.store, &hi.store, &mut out.store, &mut work.store)
+            let wa = w.addr(dev)?;
+            let (Store::Cuda(sx), Store::Cuda(sh), Store::Cuda(so), Store::Cuda(sk)) =
+                (&x.store, &hi.store, &mut out.store, &mut work.store)
             else {
                 return Err(Error::LoweringUnavailable);
             };
             let mut l = crate::cuda::Launch::new(dev.stream(), ver);
-            l.arg(sw).arg(sx).arg(sh).arg(&nn).arg(&kk).arg(so).arg(sk);
+            l.arg(&wa).arg(sx).arg(sh).arg(&nn).arg(&kk).arg(so).arg(sk);
             go(l, vblocks, 256)?;
             Ok(Some(work))
     }
@@ -2812,8 +2999,8 @@ impl Backend {
         Ok(false)
     }
 
-    /// `y = W · x` for `m` tokens on the tensor cores, `W` a `Q4_K` (`six` false) or `Q6_K` `[n, k]`
-    /// as the device holds it (`gemv_kq{4,6}_tc{8,16}`): each token's row the same bits whatever the other tokens and however
+    /// `y = W · x` for `m` tokens on the tensor cores, `W` a `kind` `[n, k]`
+    /// as the device holds it (`gemv_kq{4,5,6,8}_tc{8,16}`): each token's row the same bits whatever the other tokens and however
     /// many (16 a launch). `Ok(false)`, having done nothing, where the entries or the shape do not
     /// run (`k % 256 != 0`, not `bf16`, not CUDA).
     ///
@@ -2823,23 +3010,23 @@ impl Backend {
     pub fn try_gemv_kq_tc<T: Word + Element>(
         &self,
         (m, n, k): (usize, usize, usize),
-        (raw, six): (&Buffer<i32>, bool),
+        (raw, kind): (&Buffer<i32>, TcKind),
         x: &Buffer<T>,
         y: &mut Buffer<T>,
     ) -> Result<bool, Error> {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
             use cudarc::driver::DevicePtrMut as _;
-            let Some([eight, sixteen]) = dev.tc_kq_tc(six) else { return Ok(false) };
+            let Some([eight, sixteen]) = dev.tc_kq_tc(kind) else { return Ok(false) };
             // Above 8 tokens on a small grid, two halves of a 256-thread block (the same bits).
-            let (sixteen, threads16) = match dev.tc_kq_split(six) {
+            let (sixteen, threads16) = match dev.tc_kq_split(kind) {
                 Some([one, _]) if tc_split(n.div_ceil(16)) => (one, 256),
-                _ => (sixteen, 128),
+                _ => (sixteen, kind.threads().1),
             };
             if <T as Element>::NAME != "bf16" || m == 0 || n == 0 || k == 0 || !k.is_multiple_of(256) {
                 return Ok(false);
             }
-            if x.len() < m * k || y.len() < m * n || raw.len() < n * k / 256 * if six { 56 } else { 36 } {
+            if x.len() < m * k || y.len() < m * n || raw.len() < n * k / 256 * kind.words() {
                 return Err(Error::ShapeMismatch);
             }
             let stream = dev.stream();
@@ -2852,7 +3039,7 @@ impl Backend {
                 let take = (m - t).min(16);
                 let func = if take > 8 { sixteen } else { eight };
                 let (xt, yt, mm) = (xa + (t * k * 2) as u64, ya + (t * n * 2) as u64, u(take)?);
-                let threads = if take > 8 { threads16 } else { 128 };
+                let threads = if take > 8 { threads16 } else { kind.threads().0 };
                 timed(dev, crate::profile::GEMV_Q4_TC, &mut || {
                     let mut l = crate::cuda::Launch::new(stream, func);
                     l.arg(&wa).arg(&xt).arg(&yt).arg(&nn).arg(&kk).arg(&mm);
@@ -2865,8 +3052,8 @@ impl Backend {
         Ok(false)
     }
 
-    /// [`Self::try_gemv_kq_tc`] for up to three weights of one kind (`six`) and one input `x`
-    /// (`m` tokens of `k`), in one launch a 16 tokens (`gemv_kq{4,6}_tc{8,16}_g3`): each group's
+    /// [`Self::try_gemv_kq_tc`] for up to three weights of one `kind` and one input `x`
+    /// (`m` tokens of `k`), in one launch a 16 tokens (`gemv_kq{4,5,6,8}_tc{8,16}_g3`): each group's
     /// rows the bits its own launch gives. A group is `(the device blocks, y, n)`, `y` `[m, n]`.
     /// `Ok(false)`, having done nothing, where the entries or the shapes do not run.
     ///
@@ -2875,15 +3062,15 @@ impl Backend {
     #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
     pub fn try_gemv_kq_tc_group<T: Word + Element>(
         &self,
-        (m, k, six): (usize, usize, bool),
+        (m, k, kind): (usize, usize, TcKind),
         x: &Buffer<T>,
         groups: &mut [(&Buffer<i32>, &mut Buffer<T>, usize)],
     ) -> Result<bool, Error> {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
             use cudarc::driver::DevicePtrMut as _;
-            let Some([eight, sixteen]) = dev.tc_kq_tc_g3(six) else { return Ok(false) };
-            let words = if six { 56 } else { 36 };
+            let Some([eight, sixteen]) = dev.tc_kq_tc_g3(kind) else { return Ok(false) };
+            let words = kind.words();
             if <T as Element>::NAME != "bf16"
                 || groups.is_empty()
                 || groups.len() > 3
@@ -2912,9 +3099,9 @@ impl Backend {
             }
             let xa = cuda_addr(dev, x)?;
             let (kk, groups_y) = (u(k)?, u(count)?);
-            let (sixteen, threads16) = match dev.tc_kq_split(six) {
+            let (sixteen, threads16) = match dev.tc_kq_split(kind) {
                 Some([_, g3]) if tc_split(widest.div_ceil(16) as usize * count) => (g3, 256),
-                _ => (sixteen, 128),
+                _ => (sixteen, kind.threads().1),
             };
             let mut t = 0usize;
             while t < m {
@@ -2926,7 +3113,7 @@ impl Backend {
                     r.y += (t * r.n as usize * 2) as u64;
                 }
                 let (xt, mm) = (xa + (t * k * 2) as u64, u(take)?);
-                let threads = if take > 8 { threads16 } else { 128 };
+                let threads = if take > 8 { threads16 } else { kind.threads().0 };
                 timed(dev, crate::profile::GEMV_Q4_TC, &mut || {
                     let mut l = crate::cuda::Launch::new(stream, func);
                     l.arg(&at[0]).arg(&at[1]).arg(&at[2]).arg(&xt).arg(&kk).arg(&mm);
@@ -3247,6 +3434,34 @@ impl Backend {
         y: &mut Buffer<f32>,
     ) -> Result<bool, Error> {
         self.cuda_scores_dense(dims, w, x, y)
+    }
+
+    /// [`Self::try_gemv_rows_f32`]'s scores, bit for bit, from the `Q6_K` blocks `raw` its dense head
+    /// was expanded from. `Ok(false)`, having done nothing, where the product does not run.
+    ///
+    /// # Errors
+    /// As [`Self::try_gemv_rows_f32`].
+    #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
+    pub fn try_table_rows_f32<T: Word + Element>(
+        &self,
+        dims: (usize, usize, usize),
+        raw: &Buffer<i32>,
+        x: &Buffer<T>,
+        y: &mut Buffer<f32>,
+    ) -> Result<bool, Error> {
+        self.cuda_scores_table(dims, raw, x, y)
+    }
+
+    /// Whether a tied word table held as its `Q6_K` blocks serves lookups, the greedy screen and the
+    /// scores at width `hidden` with no dense copy.
+    #[must_use]
+    #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
+    pub fn table_kq6_ready(&self, hidden: usize) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            return hidden > 0 && hidden <= 4096 && hidden.is_multiple_of(256) && dev.tc_table_kq6().is_some();
+        }
+        false
     }
 
     /// A `Q8_0` or `Q5_K` tensor (`raw`, `numel` weights) expanded into `out`. `Ok(false)`, having
@@ -4123,6 +4338,18 @@ impl Backend {
         false
     }
 
+    /// Whether a batched decode step runs for head size `d`: [`Self::try_attn_decode_multi`] and
+    /// [`Self::try_rope_rows`] both do.
+    #[must_use]
+    #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
+    pub fn decode_multi_ready(&self, d: usize) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            return d.is_multiple_of(16) && dev.decode_multi_entry(d).is_some();
+        }
+        false
+    }
+
     /// One decode step's attention on the device: each of `heads` single queries in `q` against the
     /// first `keys` rows of the caches `k`, `v` (`[_, kv_heads, d]`), into `out` (`[heads, d]`).
     /// `Ok(false)`, having done nothing, unless CUDA with the entry, `bf16`, `d` a multiple of 8
@@ -4211,7 +4438,7 @@ impl Backend {
     /// `[b, heads, d]`, row `i`) against the `keys[i]` keys and values of its own cache (`table`,
     /// [`Self::decode_table`]), each row the bits [`Self::try_attn_decode`] gives that session's
     /// step alone. `Ok(false)`, having done nothing, unless CUDA with the entry, `bf16`, and heads
-    /// `d <= 128` with `d / 8` dividing 32.
+    /// `d <= 128` a multiple of 8.
     ///
     /// # Errors
     /// [`Error::ShapeMismatch`] if a buffer is too short, [`Error::Device`] if the launch is
@@ -4229,16 +4456,8 @@ impl Backend {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
             use cudarc::driver::DevicePtr as _;
-            let Some(func) = dev.tc_decode_multi() else { return Ok(false) };
-            if <T as Element>::NAME != "bf16"
-                || kv_heads == 0
-                || !heads.is_multiple_of(kv_heads)
-                || b == 0
-                || d == 0
-                || d > 128
-                || !d.is_multiple_of(8)
-                || !32usize.is_multiple_of(d / 8)
-            {
+            let Some(func) = dev.decode_multi_entry(d) else { return Ok(false) };
+            if <T as Element>::NAME != "bf16" || kv_heads == 0 || !heads.is_multiple_of(kv_heads) || b == 0 {
                 return Ok(false);
             }
             if q.len() < b * heads * d || out.len() < b * heads * d || table.len() < 4 * b || keys.len() < b {
@@ -5129,6 +5348,20 @@ fn attn_spans(
         None if tokens == 0 || seqs == 0 || !tokens.is_multiple_of(seqs) => None,
         None => Some((seqs, tokens / seqs, 0)),
     })
+}
+
+/// The greedy screen's second pass for `w`: `dense`, or the entry reading `Q6_K` blocks (which takes
+/// one token or many).
+#[cfg(feature = "cuda")]
+fn verify_entry<'d, T: Word>(
+    dev: &'d crate::cuda::Device,
+    w: &HeadWeight<'_, T>,
+    dense: &'d crate::cuda::Kernel,
+) -> Option<&'d crate::cuda::Kernel> {
+    match w {
+        HeadWeight::Dense(_) => Some(dense),
+        HeadWeight::Kq6(_) => dev.tc_table_kq6().map(|[_, f, ..]| f),
+    }
 }
 
 #[cfg(feature = "cuda")]

@@ -357,13 +357,34 @@ pub fn attention_forward<T: Wave>(
         return Ok(());
     }
     let rows = at.tokens * at.p.heads;
-    let own = at.offsets(be)?;
-    let cu = at.cu_seqlens.or(own.as_ref());
-    be.launch(
-        rows,
-        op,
-        RowArgs { a: Some(q), b: Some(k), c: Some(v), ia: cu, d: Some(out), fc: Some(lse), ..RowArgs::default() },
-    )?;
+    // Heads 256 wide (Gemma 3), one causal sequence, its window too.
+    let wide = tensor_cores()
+        && tc_attention()
+        && at.cu_seqlens.is_none()
+        && at.seqs == 1
+        && p.causal
+        && p.softcap == 0.0
+        && be.try_attn_tc_window(
+            (at.tokens, 0),
+            (p.heads, p.kv_heads, p.d),
+            (p.scale, p.window),
+            q,
+            (k, v),
+            out,
+            lse,
+        )?;
+    if !wide {
+        if tensor_cores() {
+            crate::slow::note("a prompt's attention on the exact kernel (head size {a}, window {b})", p.d, p.window);
+        }
+        let own = at.offsets(be)?;
+        let cu = at.cu_seqlens.or(own.as_ref());
+        be.launch(
+            rows,
+            op,
+            RowArgs { a: Some(q), b: Some(k), c: Some(v), ia: cu, d: Some(out), fc: Some(lse), ..RowArgs::default() },
+        )?;
+    }
     let t = <T as Element>::BYTES;
     ATTENTION_FORWARD.record(
         be.lowering(),

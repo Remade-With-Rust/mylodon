@@ -15,6 +15,7 @@ pub mod ops;
 pub mod profile;
 pub mod quant4;
 pub mod rms_norm;
+pub mod slow;
 pub mod ternary;
 pub mod wave1;
 

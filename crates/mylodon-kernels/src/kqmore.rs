@@ -123,6 +123,12 @@ impl KqMoreBuffers {
         self.kind
     }
 
+    /// The blocks' device words.
+    #[must_use]
+    pub fn raw(&self) -> &Buffer<i32> {
+        &self.raw
+    }
+
     /// Bytes this state holds on the device.
     #[must_use]
     pub fn bytes(&self) -> usize {
