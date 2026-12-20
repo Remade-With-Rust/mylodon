@@ -3,6 +3,20 @@
 Mylodon follows semantic versioning. Below 1.0, a minor release (0.x) may change the command line, the HTTP
 extensions or the library's API; a patch release (0.x.y) does not.
 
+## 0.1.3 - 2026-12-20
+
+- Faster: long prompts, on every family. Prompts of 512 tokens and more run their matrix products on half-precision
+  sums, added into full-precision ones every 32 terms. If a sum ever overflows, the server says so, runs that
+  prompt again on the earlier path and stays on it until it is restarted.
+- Faster: long prompts again, with no change to a reply: less memory traffic between a product's parts, and the
+  work left over at its end shared out over the idle cores.
+- Faster: prompts of about 200 to 510 tokens in `Q4_K_M`, `Q5_K_M` and `Q6_K`.
+- Faster: replies in `Q6_K`, for one chat and for several.
+- Faster: prompts of 13 to 16 tokens in `Q4_K_M`.
+- Added: `mylodon --version`.
+- Changed: replies to prompts of 512 tokens and more, and in `Q4_K_M` to those of 13 to 16 tokens, can be worded
+  differently from 0.1.2's. On Qwen3-4B, scores on GSM8K questions with worked examples in front are level.
+
 ## 0.1.2 - 2026-12-18
 
 - Faster: several chats at once in `Q5_K_M` and `Q8_0`, whose weights now take the products `Q4_K_M` had (#3).

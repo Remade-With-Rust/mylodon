@@ -114,6 +114,22 @@ pub fn upload(be: &Backend, raw: &[u8], numel: usize) -> Result<Kq4Buffers, Erro
     Ok(Kq4Buffers { raw: be.upload_le_words(raw)?, numel })
 }
 
+/// [`upload`] of a `[n, k]` tensor, its length checked against its shape.
+///
+/// # Errors
+/// As [`upload`].
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "`Backend`'s size depends on the compiled lowerings")]
+pub fn upload_rows(be: &Backend, raw: &[u8], (n, k): (usize, usize)) -> Result<Kq4Buffers, Error> {
+    let numel = n * k;
+    if numel == 0 {
+        return Err(Error::Empty);
+    }
+    if !numel.is_multiple_of(VALUES) || raw.len() != numel / VALUES * BLOCK {
+        return Err(Error::ShapeMismatch);
+    }
+    upload(be, raw, numel)
+}
+
 /// `y = x · Wᵀ` for `m` tokens (`x` `[m, k]`, `y` `[m, n]`), `W` this `[n, k]` tensor read in place
 /// ([`Backend::try_gemv_kq_many`]): each token's row the single-token product's bits. `Ok(false)`
 /// where that does not run.

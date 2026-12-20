@@ -19,9 +19,12 @@ generated alone. No C toolchain, no Python, no CUDA toolkit: the GPU driver is l
 kernels are compiled in.
 
 ```sh
-cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.1.2 --locked mylodon-serve
+cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.1.3 --locked mylodon-serve
 mylodon serve Qwen3-4B-Q4_K_M.gguf --port 8080
 ```
+
+The first start after installing takes a minute or more, while the NVIDIA driver compiles the kernels for your
+card; later starts take seconds, plus the time to read the model from disk.
 
 ```sh
 curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/json' \
@@ -47,9 +50,16 @@ better for tok/s and worse for ms.
 
 ### Where it stands
 
-Measured on v0.1.0. Since then v0.1.2 has made several chats faster in Q5_K_M and Q8_0 and on Phi-3.5, long
-prompts faster on Phi-3.5 and Gemma 3, and card memory smaller; the [changelog](CHANGELOG.md) has the list, and
-a new comparison will follow.
+The comparison with llama.cpp was made on v0.1.0. Since then:
+
+- **v0.1.2:** several chats at once are faster in Q5_K_M and Q8_0 and on Phi-3.5, long prompts are faster on
+  Phi-3.5 and Gemma 3, and most files take less card memory.
+- **v0.1.3:** long prompts are faster on every family, and Q6_K replies are faster.
+
+Neither has been run against llama.cpp yet; a new comparison will follow. The [changelog](CHANGELOG.md) has the
+details.
+
+In v0.1.0's comparison:
 
 - **Answers are as good:** GSM8K scores are level on every model (within 3 of 200), and every JSON-schema
   reply was valid, 300 of 300 on every model.
@@ -160,7 +170,7 @@ patches. A program that uses the library repeats them in its own workspace:
 
 ```toml
 [dependencies]
-mylodon = { git = "https://github.com/Remade-With-Rust/mylodon", tag = "v0.1.2", features = ["cuda"] }
+mylodon = { git = "https://github.com/Remade-With-Rust/mylodon", tag = "v0.1.3", features = ["cuda"] }
 
 [patch.crates-io]
 serde_json = { git = "https://github.com/Remade-With-Rust/rusty_json_turbo", branch = "master" }

@@ -15,9 +15,9 @@
 )]
 #![allow(clippy::many_single_char_names, reason = "the formulas' names: x, w, a, b, s, e, g, h")]
 
-use mylodon_core::Error;
 use mylodon_core::kernel::activation::Gate;
 use mylodon_core::kernel::rms_norm::Variant;
+use mylodon_core::{Error, F16};
 
 use crate::backend::{Backend, Buffer, NormAfter, TcKind};
 use crate::census::{LORA_MLP_FORWARD, LORA_QKV_FORWARD, LORA_W_FORWARD};
@@ -219,13 +219,16 @@ impl<T: Wave> Linear<T> {
     fn served(&self, be: &Backend, m: usize, x: &Buffer<T>, y: &mut Buffer<T>) -> Result<bool, Error> {
         let (paths, one) = (served_paths(), (self.out_f, self.in_f));
         let dims = (m, self.out_f, self.in_f);
-        // Off CUDA the many-token launches give way at 4 tokens where Vulkan has the `f16`
-        // tensor-core prefill, and at 64 where it does not (there the alternative tiles the
+        // Off CUDA the many-token launches give way at once where Vulkan has the `f16`
+        // tensor-core prefill, and at 64 tokens where it does not (there the alternative tiles the
         // expanded weight without tensor cores): `served_many_rows`.
         let cuda = true;
         let many = match (cuda, in_batched()) {
             (true, true) => served_many().max(16),
             (true, false) => served_many(),
+            // Weights in the lane order have no row entry: past the few-token products, the tile.
+            // `Q5_K` and `Q8_0` have no tensor-core product here: past the groups the weight is expanded.
+            (false, _) if matches!(&self.w, Weight::KqMore(_)) && be.has_tensor_core_prefill() => 4,
             (false, _) => served_many_rows(be),
         };
         // The in-product expansion's ceiling is CUDA's (each block of rows expands the weight's
@@ -272,7 +275,48 @@ impl<T: Wave> Linear<T> {
     /// whole and then multiplied (two launches, and the expanded weight written and read back every
     /// decode step); its sums run in another order, so not in exact mode.
     fn base(&self, be: &Backend, m: usize, x: &Buffer<T>, y: &mut Buffer<T>) -> Result<(), Error> {
+        let part = if self.out_f > 2 * self.in_f {
+            1
+        } else if self.in_f > 2 * self.out_f {
+            4
+        } else {
+            2
+        };
+        if half_on(be, m, part) {
+            let xh = half_input(be, m * self.in_f, x)?;
+            let w = self.held_half(be)?;
+            if be.try_gemm_half((m, self.in_f), &xh, &mut [(&*w, self.out_f, &mut *y)])? {
+                return Ok(());
+            }
+        }
         self.with_weight(be, |w| gemm_nt(be, m, self.out_f, self.in_f, x, w, y))
+    }
+
+    /// The weight in `f16` ([`half_on`]'s products), expanded straight from the codes and kept for
+    /// the [`holding_weights`] scope as [`Self::with_weight`] keeps the `bf16` one.
+    fn held_half(&self, be: &Backend) -> Result<std::rc::Rc<Buffer<F16>>, Error> {
+        // Beside the `bf16` copy's key: an odd address.
+        let key = std::ptr::from_ref(&self.w) as usize + 1;
+        let found = HELD_WEIGHTS.with(|h| {
+            h.borrow().iter().find(|(a, _)| *a == key).and_then(|(_, w)| w.clone().downcast::<Buffer<F16>>().ok())
+        });
+        if let Some(w) = found {
+            return Ok(w);
+        }
+        EXPANDED.with(|n| n.set(n.get() + 1));
+        let mut w = be.scratch::<F16>(self.out_f * self.in_f)?;
+        let done = match &self.w {
+            Weight::Kq4(q) => be.try_dq_kq4(q, &mut w)?,
+            Weight::Kq6(q) => be.try_dq_kq6(q, &mut w)?,
+            Weight::KqMore(q) => be.try_dq_kq_more(q.kind(), q.raw(), self.out_f * self.in_f, &mut w)?,
+            _ => false,
+        };
+        if !done && !be.try_to_f16(&self.expanded(be)?, self.out_f * self.in_f, &mut w)? {
+            return Err(Error::LoweringUnavailable);
+        }
+        let w = std::rc::Rc::new(w);
+        HELD_WEIGHTS.with(|h| h.borrow_mut().push((key, w.clone())));
+        Ok(w)
     }
 
     /// `y = matmul_lora(x)` for `m` tokens.
@@ -564,9 +608,17 @@ fn tiled_ceiling() -> usize {
 /// The most tokens a served weight's product takes through the many-token launches. Measured on
 /// Qwen3-4B (RTX 4060): they cost ~5 ms a token whatever the launch's width, the expand-and-tile
 /// road ~80 ms flat to a few dozen tokens: 8 tokens 85 -> 44 ms, 16 tokens 99 -> 82, 29 tokens 78
-/// -> 165 (so not taken there).
+/// -> 165 (so not taken there). [`set_served_many`] raises the default for a `Q4_K_M` file.
 fn served_many() -> usize {
-    12
+    static MANY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MANY.get_or_init(|| SERVED_MANY_DEFAULT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+static SERVED_MANY_DEFAULT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(12);
+
+/// Read once, at the first prompt, so set it before.
+pub fn set_served_many(tokens: usize) {
+    SERVED_MANY_DEFAULT.store(tokens, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Rows a warp of the many-token `Q4_K` (`six` false) or `Q6_K` products on CUDA for a launch of
@@ -584,10 +636,12 @@ pub(crate) fn head_rows() -> usize {
     2
 }
 
-/// Both prefills give the same 32 ids on the 8-, 16- and 29-token prompts (the 8-token one leaves
-/// nvptx's at the 25th id on either, so that is the decode's, not the prefill's).
+/// It was 4 while that prefill took ~240 ms however short the prompt. On the 64-row tile a cutoff
+/// of 4 cost prompts of 2 / 3 / 4 tokens 33 / 37 / 41 ms against 26 / 24 / 26: no grouped products,
+/// and every `Q6_K` weight on the row entry.
 fn served_many_rows(be: &Backend) -> usize {
-    if be.has_tensor_core_prefill() { 4 } else { 64 }
+    let _ = be;
+    64
 }
 
 fn served_paths() -> u32 {
@@ -766,8 +820,68 @@ thread_local! {
     /// Inside [`holding_weights`]: the weights expanded so far, keyed by the weight's address.
     static HELD_WEIGHTS: std::cell::RefCell<Vec<(usize, std::rc::Rc<dyn std::any::Any>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Inside [`sharing_half_input`]: the activations in `f16`, once a product has converted them.
+    #[allow(clippy::type_complexity, reason = "outside the scope, inside it, inside it and converted")]
+    static HALF_INPUT: std::cell::RefCell<Option<Option<std::rc::Rc<Buffer<F16>>>>> =
+        const { std::cell::RefCell::new(None) };
     static HOLDING_WEIGHTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EXPANDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Set once an `f16` sum overflowed ([`half_failed`]): this process keeps to `bf16` from then on.
+static HALF_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the product `part` (`half_parts`) of `m` tokens runs on `f16` sums: inside
+/// [`holding_weights`] only, the long prompts' passes.
+fn half_on(be: &Backend, m: usize, part: u32) -> bool {
+    let _ = part;
+    m > 64
+        && weights_held()
+        && !HALF_OFF.load(std::sync::atomic::Ordering::Relaxed)
+        && be.has_half_products()
+}
+
+/// Whether the `f16` sums of the prompt just run overflowed: they are then off for good, and the
+/// caller runs it again (on `bf16`). Costs one read of a device word, and none where no product
+/// takes them.
+///
+/// # Errors
+/// Device errors.
+pub fn half_failed(be: &Backend) -> Result<bool, Error> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if HALF_OFF.load(Relaxed) || !be.has_half_products() || !be.half_overflowed()? {
+        return Ok(false);
+    }
+    HALF_OFF.store(true, Relaxed);
+    eprintln!("mylodon: this model's values are too large for half-precision sums; long prompts use bf16 from here on");
+    Ok(true)
+}
+
+/// `x`'s `len` values in `f16`, converted once for the two products of [`sharing_half_input`].
+fn half_input<T: Wave>(be: &Backend, len: usize, x: &Buffer<T>) -> Result<std::rc::Rc<Buffer<F16>>, Error> {
+    let shared = HALF_INPUT.with(|h| h.borrow().as_ref().and_then(Clone::clone));
+    if let Some(v) = shared {
+        return Ok(v);
+    }
+    let mut v = be.scratch::<F16>(len)?;
+    if !be.try_to_f16(x, len, &mut v)? {
+        return Err(Error::LoweringUnavailable);
+    }
+    let v = std::rc::Rc::new(v);
+    HALF_INPUT.with(|h| {
+        if let Some(slot) = h.borrow_mut().as_mut() {
+            *slot = Some(v.clone());
+        }
+    });
+    Ok(v)
+}
+
+/// Run `f`, whose products all read the same activations (an MLP's gate and up).
+fn sharing_half_input<R>(f: impl FnOnce() -> R) -> R {
+    HALF_INPUT.with(|h| *h.borrow_mut() = Some(None));
+    let r = f();
+    HALF_INPUT.with(|h| *h.borrow_mut() = None);
+    r
 }
 
 /// Run `f` with every weight it expands kept until it returns (a layer run over several passes
@@ -919,6 +1033,15 @@ fn served_qkv_blk3<T: Wave>(
     }
     let [oq, ok, ov] = out;
     let k = p.q.in_f;
+    if half_on(be, m, 8) {
+        let xh = half_input(be, m * k, x)?;
+        let w = [p.q.held_half(be)?, p.k.held_half(be)?, p.v.held_half(be)?];
+        let mut products =
+            [(&*w[0], p.q.out_f, &mut *oq), (&*w[1], p.k.out_f, &mut *ok), (&*w[2], p.v.out_f, &mut *ov)];
+        if be.try_gemm_half((m, k), &xh, &mut products)? {
+            return Ok(true);
+        }
+    }
     p.q.with_weight(be, |wq| {
         p.k.with_weight(be, |wk| {
             p.v.with_weight(be, |wv| {
@@ -995,8 +1118,10 @@ pub fn lora_mlp_forward<T: Wave>(
     let (mut e, mut g, mut h) = (be.scratch::<T>(m * inter)?, be.scratch::<T>(m * inter)?, be.scratch::<T>(m * inter)?);
     if !decode_grouped(be, m, x, &mut [(&p.gate, &mut e, 0), (&p.up, &mut g, 0)])?
     {
-        p.gate.forward(be, m, x, &mut e)?;
-        p.up.forward(be, m, x, &mut g)?;
+        sharing_half_input(|| {
+            p.gate.forward(be, m, x, &mut e)?;
+            p.up.forward(be, m, x, &mut g)
+        })?;
     }
     wave1::act_forward_on(be, p.kind, m, inter, &e, &g, &mut h)?;
     p.down.forward(be, m, &h, y)?;

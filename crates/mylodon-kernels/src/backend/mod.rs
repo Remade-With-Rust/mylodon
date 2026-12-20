@@ -1479,6 +1479,11 @@ impl Backend {
             let tiles = m.div_ceil(128) * n.div_ceil(128);
             if tiles <= crate::cuda::TC_SPLIT_TILES {
                 let splits = (blk_target() * dev.sms()).div_ceil(tiles).clamp(1, (k / 256).max(1));
+                // `blocks` a tile, and the entry's argument (`gemm_blk`'s `INNER` entries).
+                let (blocks, su) = match kind {
+                    Blk::Bf16 if !ab && !kn && threads == 128 => blk_slices((m, k), splits),
+                    _ => (splits, splits),
+                };
                 // A last partial row block on 32-row tiles (`gemm_tc_bf16_blk_w64m`, the same bits,
                 // at the full product's `splits`): 898 tokens, 7 + 1 small row blocks for 8 of 128.
                 let (bfunc, launched) = match (kind, ab, kn, threads, dev.tc_blk_w64m()) {
@@ -1487,8 +1492,19 @@ impl Backend {
                     }
                     _ => (bfunc, tiles),
                 };
-                let part = if splits > 1 {
-                    Some(self.scratch::<f32>(splits * tiles.max(launched) * 128 * 128)?)
+                // Tiles left over from whole rounds of the SMs, on quarter tiles ([`blk_cut`]).
+                let (bfunc, launched, cut) = match (kind, ab, kn, threads, dev.tc_blk_w64m()) {
+                    (Blk::Bf16, false, false, 128, Some(f))
+                        if blocks == 1 && m.is_multiple_of(128) && blk_cut(tiles, dev.sms()) > 0 =>
+                    {
+                        let cut = blk_cut(tiles, dev.sms());
+                        BLK_CUT_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        (f, tiles + 3 * cut, cut)
+                    }
+                    _ => (bfunc, launched, 0),
+                };
+                let part = if blocks > 1 {
+                    Some(self.scratch::<f32>(blocks * tiles.max(launched) * 128 * 128)?)
                 } else {
                     None
                 };
@@ -1499,8 +1515,8 @@ impl Backend {
                     Some(Store::Cuda(p)) => p,
                     _ => &dev.dummies().f32,
                 };
-                let grid = u(launched * splits)?;
-                let (mu, nu, ku, su, acc) = (u(m)?, u(n)?, u(k)?, u(splits)?, u32::from(accumulate));
+                let grid = u(launched * blocks)?;
+                let (mu, nu, ku, su, acc) = (u(m)?, u(n)?, u(k)?, u(su)?, u32::from(accumulate) | (u(cut)? << 16));
                 let rs = match kind {
                     Blk::H16(Some(Buffer { store: Store::Cuda(r), .. })) => Some(r),
                     Blk::H16(Some(_)) => return Err(Error::LoweringUnavailable),
@@ -1576,13 +1592,15 @@ impl Backend {
             let splits = products
                 .each_ref()
                 .map(|(_, n, _)| (blk_target() * dev.sms()).div_ceil(tiles(*n)).clamp(1, (k / 256).max(1)));
+            // Each one's blocks a tile, and the entry's argument ([`blk_slices`]).
+            let slices = splits.map(|s| blk_slices((m, k), s));
             let launched = products.each_ref().map(|(_, n, _)| (m / 128 + (m % 128).div_ceil(32)) * n.div_ceil(128));
             if launched.iter().sum::<usize>() > crate::cuda::TC_SPLIT_TILES {
                 return Ok(false);
             }
-            let blocks: usize = launched.iter().zip(&splits).map(|(t, s)| t * s).sum();
+            let blocks: usize = launched.iter().zip(&slices).map(|(t, (b, _))| t * b).sum();
             let part =
-                if splits.iter().any(|&s| s > 1) { Some(self.scratch::<f32>(blocks * 128 * 128)?) } else { None };
+                if slices.iter().any(|&(b, _)| b > 1) { Some(self.scratch::<f32>(blocks * 128 * 128)?) } else { None };
             let sp: &cudarc::driver::CudaSlice<f32> = match part.as_ref().map(|p| &p.store) {
                 Some(Store::Cuda(p)) => p,
                 _ => &dev.dummies().f32,
@@ -1598,7 +1616,7 @@ impl Backend {
                 return Err(Error::LoweringUnavailable);
             };
             let (grid, mu, ku) = (u(blocks)?, u(m)?, u(k)?);
-            let (nu, su) = ([u(n0)?, u(n1)?, u(n2)?], [u(splits[0])?, u(splits[1])?, u(splits[2])?]);
+            let (nu, su) = ([u(n0)?, u(n1)?, u(n2)?], [u(slices[0].1)?, u(slices[1].1)?, u(slices[2].1)?]);
             let mut run = || {
                 let mut l = crate::cuda::Launch::new(dev.stream(), func);
                 l.arg(sa).arg(sb0).arg(sb1).arg(sb2).arg(&mut *sc0).arg(&mut *sc1).arg(&mut *sc2).arg(sp).arg(counts);
@@ -1614,6 +1632,140 @@ impl Backend {
                 run()?;
             }
             return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// `dst[..n] = f16(src[..n])`: the `f16` products' operands. `Ok(false)`, having done nothing,
+    /// unless CUDA with the entry, `src` `bf16`, `n % 8 == 0`.
+    ///
+    /// # Errors
+    /// [`Error::ShapeMismatch`] if a buffer is short, [`Error::Device`] if the launch is refused.
+    #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
+    pub fn try_to_f16<T: Word + Element>(
+        &self,
+        src: &Buffer<T>,
+        n: usize,
+        dst: &mut Buffer<F16>,
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            if <T as Element>::NAME != "bf16" || n == 0 || !n.is_multiple_of(8) {
+                return Ok(false);
+            }
+            let Some((func, _)) = dev.tc_h16(2) else { return Ok(false) };
+            if src.len() < n || dst.len() < n {
+                return Err(Error::ShapeMismatch);
+            }
+            let (Store::Cuda(ss), Store::Cuda(sd)) = (&src.store, &mut dst.store) else {
+                return Err(Error::LoweringUnavailable);
+            };
+            let (nu, grid) = (u(n)?, u((n / 8).div_ceil(256))?);
+            let mut run = || {
+                let mut l = crate::cuda::Launch::new(dev.stream(), func);
+                l.arg(ss).arg(&mut *sd).arg(&nu);
+                go(l, grid, 256)
+            };
+            timed(dev, crate::profile::TO_F16, &mut run)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Whether this backend has the `f16`-sum products of a long prompt ([`Self::try_gemm_half`]).
+    #[must_use]
+    pub fn has_half_products(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            return (0..2).all(|i| dev.tc_half(i).is_some()) && dev.tc_h16(2).is_some() && dev.dq_half_ready();
+        }
+        false
+    }
+
+    /// One or three products `c_g = r(a · b_gᵀ)` of one `a` (`[m, k]`; `b_g` `[n_g, k]`) on `f16`
+    /// operands and 32-`k` `f16` sums added into `f32` ones: up to twice the `bf16` products' rate,
+    /// other bits, the same however the rows are tiled. A sum past 65,504 sets the device's
+    /// overflow word ([`Self::half_overflowed`]). `Ok(false)`, having done nothing, unless CUDA
+    /// with the entries, `c` `bf16`, `m > 64`, `k % 32 == 0` and each `n_g % 8 == 0`.
+    ///
+    /// # Errors
+    /// [`Error::ShapeMismatch`] if a buffer is too short, [`Error::Device`] if the launch is refused.
+    #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
+    pub fn try_gemm_half<T: Word + Element>(
+        &self,
+        (m, k): (usize, usize),
+        a: &Buffer<F16>,
+        products: &mut [(&Buffer<F16>, usize, &mut Buffer<T>)],
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            let three = products.len() == 3;
+            let Some((func, counts)) = dev.tc_half(usize::from(three)) else { return Ok(false) };
+            if !(three || products.len() == 1)
+                || <T as Element>::NAME != "bf16"
+                || m <= 64
+                || k == 0
+                || !k.is_multiple_of(32)
+                || products.iter().any(|(_, n, _)| *n == 0 || !n.is_multiple_of(8))
+            {
+                return Ok(false);
+            }
+            if a.len() < m * k || products.iter().any(|(b, n, c)| b.len() < n * k || c.len() < m * n) {
+                return Err(Error::ShapeMismatch);
+            }
+            let rows = m / 128 + (m % 128).div_ceil(32);
+            let tiles: usize = products.iter().map(|(_, n, _)| rows * n.div_ceil(128)).sum();
+            let cut = if !three && m.is_multiple_of(128) { blk_cut(tiles, dev.sms()) } else { 0 };
+            let (mu, ku, grid, over) = (u(m)?, u(k)?, u(tiles + 3 * cut)?, &dev.dummies().overflowed);
+            let mut out = Vec::with_capacity(3);
+            for (b, n, c) in &mut *products {
+                let (Store::Cuda(b), Store::Cuda(c)) = (&b.store, &mut c.store) else {
+                    return Err(Error::LoweringUnavailable);
+                };
+                out.push((b, u(*n)?, c));
+            }
+            let Store::Cuda(sa) = &a.store else { return Err(Error::LoweringUnavailable) };
+            let (one, alpha, add) = (1u32, 1.0f32, u(cut)? << 16);
+            let ns: Vec<u32> = out.iter().map(|(_, n, _)| *n).collect();
+            let mut run = || {
+                let mut l = crate::cuda::Launch::new(dev.stream(), func);
+                l.arg(sa);
+                for (b, ..) in &out {
+                    l.arg(*b);
+                }
+                for (.., c) in &mut out {
+                    l.arg(&mut **c);
+                }
+                l.arg(over).arg(counts).arg(&mu);
+                for n in &ns {
+                    l.arg(n);
+                }
+                l.arg(&ku).arg(&one);
+                if three {
+                    l.arg(&one).arg(&one);
+                } else {
+                    l.arg(&alpha).arg(&add);
+                }
+                go(l, grid, 128)
+            };
+            timed(dev, crate::profile::GEMM_TC, &mut run)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Whether any [`Self::try_gemm_half`] on this device has overflowed since it was opened (waits
+    /// for the work queued so far). It stays set: the caller gives up `f16` sums for good.
+    ///
+    /// # Errors
+    /// [`Error::Device`] if the read fails.
+    pub fn half_overflowed(&self) -> Result<bool, Error> {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            let mut word = [0.0f32];
+            dev.stream().memcpy_dtoh(&dev.dummies().overflowed, &mut word).map_err(crate::cuda::dev_err)?;
+            dev.stream().synchronize().map_err(crate::cuda::dev_err)?;
+            return Ok(word[0] != 0.0);
         }
         Ok(false)
     }
@@ -3213,6 +3365,7 @@ impl Backend {
     ) -> Result<bool, Error> {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
+            use cudarc::driver::DevicePtrMut as _;
             let Some(entries) = dev.tc_kq_more_gemm(kind == KqMore::Q5) else { return Ok(false) };
             let (step, words) = match kind {
                 KqMore::Q5 => (256, n * k / 256 * 44),
@@ -3231,17 +3384,22 @@ impl Backend {
             if a.len() < m * k || c.len() < m * n {
                 return Err(Error::ShapeMismatch);
             }
-            let (func, rows) =
-                entries.into_iter().min_by_key(|(_, rows)| (m.div_ceil(*rows) * rows, *rows)).unwrap_or(entries[0]);
-            let (Store::Cuda(sa), Store::Cuda(sw), Store::Cuda(sc)) = (&a.store, &raw.store, &mut c.store) else {
-                return Err(Error::LoweringUnavailable);
-            };
-            let (grid, mu, nu, ku) = (u(m.div_ceil(rows) * (n / 32))?, u(m)?, u(n)?, u(k)?);
-            timed(dev, crate::profile::GEMV_Q4_TC, &mut || {
-                let mut l = crate::cuda::Launch::new(dev.stream(), func);
-                l.arg(sa).arg(sw).arg(&mut *sc).arg(&mu).arg(&nu).arg(&ku);
-                go(l, grid, 128)
-            })?;
+            let Store::Cuda(sc) = &mut c.store else { return Err(Error::LoweringUnavailable) };
+            let (aa, wa, ca) = (cuda_addr(dev, a)?, cuda_addr(dev, raw)?, sc.device_ptr_mut(dev.stream()).0);
+            let (nu, ku) = (u(n)?, u(k)?);
+            let mut at = 0usize;
+            for (rows, take) in kq_prompt_plan(kq_route(if kind == KqMore::Q5 { TcKind::Q5 } else { TcKind::Q8 }), m) {
+                let Some((func, _)) = entries.iter().find(|(_, r)| *r == rows) else { return Err(Error::Geometry) };
+                let (at_a, at_c) = (aa + (at * k * 2) as u64, ca + (at * n * 2) as u64);
+                let (grid, mu) = (u(take.div_ceil(rows) * (n / 32))?, u(take)?);
+                timed(dev, crate::profile::GEMV_Q4_TC, &mut || {
+                    let mut l = crate::cuda::Launch::new(dev.stream(), func);
+                    l.arg(&at_a).arg(&wa).arg(&at_c).arg(&mu).arg(&nu).arg(&ku);
+                    go(l, grid, 128)
+                })?;
+                KQ_PROMPT_LAUNCHES[usize::from(rows > 64)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                at += take;
+            }
             return Ok(true);
         }
         Ok(false)
@@ -3266,6 +3424,7 @@ impl Backend {
     ) -> Result<bool, Error> {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
+            use cudarc::driver::DevicePtrMut as _;
             let Some(entries) = dev.tc_kq_gemm(six) else { return Ok(false) };
             if <T as Element>::NAME != "bf16"
                 || m == 0
@@ -3280,17 +3439,22 @@ impl Backend {
             if a.len() < m * k || c.len() < m * n {
                 return Err(Error::ShapeMismatch);
             }
-            let (func, rows) =
-                entries.into_iter().min_by_key(|(_, rows)| (m.div_ceil(*rows) * rows, *rows)).unwrap_or(entries[0]);
-            let (Store::Cuda(sa), Store::Cuda(sw), Store::Cuda(sc)) = (&a.store, &raw.store, &mut c.store) else {
-                return Err(Error::LoweringUnavailable);
-            };
-            let (grid, mu, nu, ku) = (u(m.div_ceil(rows) * (n / 32))?, u(m)?, u(n)?, u(k)?);
-            timed(dev, crate::profile::GEMV_Q4_TC, &mut || {
-                let mut l = crate::cuda::Launch::new(dev.stream(), func);
-                l.arg(sa).arg(sw).arg(&mut *sc).arg(&mu).arg(&nu).arg(&ku);
-                go(l, grid, 128)
-            })?;
+            let Store::Cuda(sc) = &mut c.store else { return Err(Error::LoweringUnavailable) };
+            let (aa, wa, ca) = (cuda_addr(dev, a)?, cuda_addr(dev, raw)?, sc.device_ptr_mut(dev.stream()).0);
+            let (nu, ku) = (u(n)?, u(k)?);
+            let mut at = 0usize;
+            for (rows, take) in kq_prompt_plan(kq_route(if six { TcKind::Q6 } else { TcKind::Q4 }), m) {
+                let Some((func, _)) = entries.iter().find(|(_, r)| *r == rows) else { return Err(Error::Geometry) };
+                let (at_a, at_c) = (aa + (at * k * 2) as u64, ca + (at * n * 2) as u64);
+                let (grid, mu) = (u(take.div_ceil(rows) * (n / 32))?, u(take)?);
+                timed(dev, crate::profile::GEMV_Q4_TC, &mut || {
+                    let mut l = crate::cuda::Launch::new(dev.stream(), func);
+                    l.arg(&at_a).arg(&wa).arg(&at_c).arg(&mu).arg(&nu).arg(&ku);
+                    go(l, grid, 128)
+                })?;
+                KQ_PROMPT_LAUNCHES[usize::from(rows > 64)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                at += take;
+            }
             return Ok(true);
         }
         Ok(false)
@@ -3320,7 +3484,8 @@ impl Backend {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
             let Some([func, _]) = dev.tc_kq6() else { return Ok(false) };
-            if <T as Element>::NAME != "bf16" {
+            let half = <T as Element>::NAME == "f16";
+            if !half && <T as Element>::NAME != "bf16" {
                 return Ok(false);
             }
             if out.len() < q.numel() {
@@ -3330,9 +3495,10 @@ impl Backend {
                 return Err(Error::LoweringUnavailable);
             };
             let n = u(q.numel())?;
+            let stored = n | if half { 1 << 31 } else { 0 };
             timed(dev, crate::profile::GEMV_Q4_TC, &mut || {
                 let mut l = crate::cuda::Launch::new(dev.stream(), func);
-                l.arg(sr).arg(&mut *so).arg(&n);
+                l.arg(sr).arg(&mut *so).arg(&stored);
                 go(l, (n / 16).div_ceil(256), 256)
             })?;
             return Ok(true);
@@ -3484,7 +3650,8 @@ impl Backend {
                 KqMore::Q5 => dev.tc_kq5(),
             };
             let Some([func, _]) = entries else { return Ok(false) };
-            if <T as Element>::NAME != "bf16" || !numel.is_multiple_of(kind.values()) {
+            let half = <T as Element>::NAME == "f16";
+            if !half && <T as Element>::NAME != "bf16" || !numel.is_multiple_of(kind.values()) {
                 return Ok(false);
             }
             if out.len() < numel {
@@ -3494,13 +3661,14 @@ impl Backend {
                 return Err(Error::LoweringUnavailable);
             };
             let n = u(numel)?;
+            let stored = n | if half { 1 << 31 } else { 0 };
             let per = match kind {
                 KqMore::Q8 => 4,
                 KqMore::Q5 => 8,
             };
             timed(dev, crate::profile::GEMV_Q4_TC, &mut || {
                 let mut l = crate::cuda::Launch::new(dev.stream(), func);
-                l.arg(sr).arg(&mut *so).arg(&n);
+                l.arg(sr).arg(&mut *so).arg(&stored);
                 go(l, (n / per).div_ceil(256), 256)
             })?;
             return Ok(true);
@@ -3588,7 +3756,8 @@ impl Backend {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
             let Some([func, ..]) = dev.tc_kq4() else { return Ok(false) };
-            if <T as Element>::NAME != "bf16" {
+            let half = <T as Element>::NAME == "f16";
+            if !half && <T as Element>::NAME != "bf16" {
                 return Ok(false);
             }
             if out.len() < q.numel() {
@@ -3598,9 +3767,10 @@ impl Backend {
                 return Err(Error::LoweringUnavailable);
             };
             let n = u(q.numel())?;
+            let stored = n | if half { 1 << 31 } else { 0 };
             timed(dev, crate::profile::GEMV_Q4_TC, &mut || {
                 let mut l = crate::cuda::Launch::new(dev.stream(), func);
-                l.arg(sr).arg(&mut *so).arg(&n);
+                l.arg(sr).arg(&mut *so).arg(&stored);
                 go(l, (n / 8).div_ceil(256), 256)
             })?;
             return Ok(true);
@@ -5274,6 +5444,41 @@ fn blk_target() -> usize {
     4
 }
 
+#[doc(hidden)]
+pub static BLK_INNER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// A block product's `(blocks a tile, the entry's `splits` argument)` for `splits` slices of `K`:
+/// one block summing the slices in turn (the argument's high half), the same bits as a block a
+/// slice without writing and gathering each one's sums.
+#[cfg(feature = "cuda")]
+fn blk_slices((m, k): (usize, usize), splits: usize) -> (usize, usize) {
+    // A long `K` with a partial last row block stays split (`down` at 464 tokens: 1.12 in one).
+    let split = k >= 8192 && !m.is_multiple_of(128);
+    if splits > 1 && !split && BLK_INNER.load(std::sync::atomic::Ordering::Relaxed) {
+        (1, (splits << 16) | 1)
+    } else {
+        (splits, splits)
+    }
+}
+
+#[doc(hidden)]
+pub static BLK_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Launches with cut tiles, for the tests to see that they ran.
+#[doc(hidden)]
+pub static BLK_CUT_LAUNCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many of a block product's `tiles` to cut into quarters: those left over from whole rounds of
+/// the `sms`, when that takes work off the busiest SM (80 tiles on 24: 4 tiles -> 3.5; `o` 0.94,
+/// `down` 0.95 at 512 tokens) and the tiles do not all run at once, two an SM (40 tiles: 1.09).
+/// The same bits; 0: none.
+#[cfg(feature = "cuda")]
+fn blk_cut(tiles: usize, sms: usize) -> usize {
+    let left = tiles % sms.max(1);
+    let gains = left > 0 && tiles > 2 * sms && (4 * left).div_ceil(sms) < 4;
+    if gains && BLK_CUT.load(std::sync::atomic::Ordering::Relaxed) { left } else { 0 }
+}
+
 /// Whether `threads` fit one block of `f` (its register-limited maximum).
 #[cfg(feature = "cuda")]
 fn fits(f: &crate::cuda::Kernel, threads: usize) -> bool {
@@ -5486,6 +5691,44 @@ pub struct T2Gemv<'a, T: Word> {
     pub lora: Option<(&'a Buffer<T>, &'a Buffer<T>, f32)>,
     /// The output.
     pub y: &'a mut Buffer<T>,
+}
+
+/// How a served weight's prompt product covers its tokens with blocks of rows: the routes of
+/// [`kq_prompt_plan`]. Every one gives the same bits (a token's row depends on that token alone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KqRoute {
+    /// 64-row blocks throughout.
+    Narrow,
+    /// 128-row blocks where they pad no more than 64-row ones would, else 64-row throughout.
+    Wide,
+    /// 128-row blocks, and a last one of 64 rows where that holds the rest.
+    Mixed,
+}
+
+/// The launches of a prompt product of `m` tokens, in token order: `(rows a block, tokens)`.
+pub fn kq_prompt_plan(route: KqRoute, m: usize) -> impl Iterator<Item = (usize, usize)> {
+    let (whole, rest) = (m / 128 * 128, m % 128);
+    let parts = match route {
+        KqRoute::Wide | KqRoute::Mixed if rest == 0 || rest > 64 => [(128, m), (64, 0)],
+        KqRoute::Mixed => [(128, whole), (64, rest)],
+        KqRoute::Narrow | KqRoute::Wide => [(64, m), (64, 0)],
+    };
+    parts.into_iter().filter(|(_, tokens)| *tokens != 0)
+}
+
+/// How many prompt products' launches ran on 64-row and on 128-row blocks: the tests' witness.
+#[doc(hidden)]
+pub static KQ_PROMPT_LAUNCHES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The route a weight type's prompt products take. `Q8_0` 0.91-1.11, no clear side, so left.
+#[cfg(feature = "cuda")]
+fn kq_route(kind: TcKind) -> KqRoute {
+    static FIXED: std::sync::OnceLock<Option<KqRoute>> = std::sync::OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| None);
+    fixed.unwrap_or(match kind {
+        TcKind::Q5 | TcKind::Q6 => KqRoute::Mixed,
+        TcKind::Q4 | TcKind::Q8 => KqRoute::Narrow,
+    })
 }
 
 /// A CUDA buffer's device address (for a launch table or a by-value argument).

@@ -29,6 +29,10 @@ fn run() -> Result<(), String> {
         println!("{USAGE}");
         return Ok(());
     }
+    if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
+        println!("mylodon {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if args.next().as_deref() != Some("serve") {
         return Err(USAGE.to_owned());
     }

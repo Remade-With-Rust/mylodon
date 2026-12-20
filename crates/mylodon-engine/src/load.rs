@@ -204,6 +204,12 @@ pub fn load_model(c: &GpuConfig, dir: &Path, max_len: usize) -> Result<Model<Bf1
         }
         let types: Vec<String> = by_type.iter().map(|(t, n)| format!("{n} {t}")).collect();
         eprintln!("{}: {} tensors served from {} ({})", dir.display(), kq4.len(), path.display(), types.join(", "));
+        // A `Q4_K_M` file's prompts of 13-16 tokens on the decode products: 0.58-0.68 of the time
+        // (Qwen3-4B, RTX 4060), 500 sums of 16 tokens 497 right either way. `Q6_K` gained less and
+        // its scores did not settle it: 12 there.
+        if by_type.contains_key("Q4_K") {
+            mylodon_kernels::lora::set_served_many(16);
+        }
         Model::<Bf16>::load_shards_kq4(be, &config, &shards, &kq4, max_len)
             .map_err(|e| format!("load {} from {}: {e}", dir.display(), path.display()))?
     } else {

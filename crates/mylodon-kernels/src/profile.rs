@@ -106,6 +106,10 @@ pub(crate) const GEMM_T2: u32 = SPECIAL + 6;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code, reason = "recorded by the CUDA path only"))]
 pub(crate) const GEMV_T2: u32 = SPECIAL + 8;
 
+/// The slot the loss head's `f16` casts (`cvt_bf16_f16`) record into.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code, reason = "recorded by the CUDA path only"))]
+pub(crate) const TO_F16: u32 = SPECIAL + 9;
+
 static TIMES: Mutex<[(Duration, u64); SLOTS]> = Mutex::new([(Duration::ZERO, 0); SLOTS]);
 
 /// Host-side plumbing counters, kept while profiling: zero-filled allocations, host→device

@@ -587,7 +587,7 @@ pub fn rotary_order(d: usize, r: usize) -> Vec<usize> {
         .collect()
 }
 
-/// `route`, and every token's sigmoid scores (`[tokens, experts]`), which the router's backward
+/// [`route`], and every token's sigmoid scores (`[tokens, experts]`), which the router's backward
 /// reads.
 #[must_use]
 pub fn route_scored(
@@ -1706,7 +1706,7 @@ impl<T: Wave> Model<T> {
                                 Weight::Kq6(mylodon_kernels::kq6::upload(&be, raw, out_f * in_f)?)
                             }
                             (mylodon_ternary::gguf::TYPE_Q4_K, _) => {
-                                Weight::Kq4(mylodon_kernels::kq4::upload(&be, raw, out_f * in_f)?)
+                                Weight::Kq4(mylodon_kernels::kq4::upload_rows(&be, raw, (out_f, in_f))?)
                             }
                             (_, Some(kind)) => {
                                 Weight::KqMore(mylodon_kernels::kqmore::upload(&be, kind, raw, out_f * in_f)?)
@@ -3286,9 +3286,13 @@ impl<T: Wave> Model<T> {
         for (&(s, e), b) in spans.iter().zip(&bids) {
             xs.push(Some(Input::Plain(self.embedded(&ids[s..e], b)?)));
         }
+        // A prompt shorter than a pass: no other pass would use the expanded weights, and reading
+        // the codes in the product is quicker. Its place and length decide it, so a prompt's bits
+        // repeat: a pass this short is never kept for a later turn.
+        let alone = matches!(spans[..], [(0, e)] if e < c);
         for (i, (l, (ck, cv))) in self.layers.iter().zip(cache.k.iter_mut().zip(cache.v.iter_mut())).enumerate() {
             let next_norm = self.layers.get(i + 1).map_or(&self.norm, |n| &n.attn_norm);
-            lora::holding_weights(|| -> Result<(), Error> {
+            let mut passes = || -> Result<(), Error> {
                 for (j, &(s, e)) in spans.iter().enumerate() {
                     let x = xs[j].take().ok_or(Error::Format)?;
                     let sh = Shape { at: ats[j], rope: None };
@@ -3304,7 +3308,12 @@ impl<T: Wave> Model<T> {
                     xs[j] = Some(out.ok_or(Error::Format)?);
                 }
                 Ok(())
-            })?;
+            };
+            if alone { passes() } else { lora::holding_weights(passes) }?;
+        }
+        // An `f16` sum overflowed: the same passes again over the same positions, on `bf16`.
+        if !alone && lora::half_failed(be)? {
+            return self.chunked_layers(cache, ids, from, c);
         }
         let (s, e) = *spans.last().ok_or(Error::Geometry)?;
         match xs.pop().flatten() {

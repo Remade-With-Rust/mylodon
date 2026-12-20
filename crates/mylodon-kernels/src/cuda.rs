@@ -331,6 +331,9 @@ pub const ELEM_TC: [&str; 9] = [
 /// to `f16` cast of their operands.
 pub const H16_TC: [&str; 3] = ["gemm_tc_f16_blk_w64", "gemm_tc_f16_blk_nn_w64_ab_rs", "cvt_bf16_f16"];
 
+/// A long prompt's products on `f16` sums: one product, and a layer's q / k / v.
+pub const HALF_TC: [&str; 2] = ["gemm_tc_h16_blk_w64m", "gemm_tc_h16_blk_w64m_g3"];
+
 /// The 4-bit forward's 128-register twin, its grouped form, and the adapters' scatter.
 pub const MORE_TC: [&str; 138] = [
     "gemm_tc_q4_tail_r128",
@@ -642,6 +645,7 @@ pub struct Device {
     /// Fast mode's `f16` loss head: `gemm_tc_f16_blk_w64` (the logits), `gemm_tc_f16_blk_nn_w64_ab_rs`
     /// (the `dX`) and `cvt_bf16_f16` (their operands).
     tc_h16: [Option<Kernel>; 3],
+    tc_half: [Option<Kernel>; 2],
     /// The [`ELEM_TC`] entries, from the same module.
     tc_elem: [Option<Kernel>; 9],
     dummies: Dummies,
@@ -722,6 +726,8 @@ pub struct Dummies {
     pub(crate) f32: CudaSlice<f32>,
     pub(crate) u16: CudaSlice<u16>,
     pub(crate) i32: CudaSlice<i32>,
+    /// Not a dummy: set by an `f16` product whose sums overflowed ([`HALF_TC`]), never cleared.
+    pub(crate) overflowed: CudaSlice<f32>,
 }
 
 impl std::fmt::Debug for Device {
@@ -840,6 +846,7 @@ impl Device {
         ]
         .map(one);
         let (tc_h16, [tc_q4_r128, tc_q4_group, tc_util @ ..]) = (H16_TC.map(one), MORE_TC.map(one));
+        let tc_half = HALF_TC.map(one);
         let tc = tc_module.and_then(|m| {
             let big = m.function(GEMM_TC[0].0).ok()?;
             let small = m.function(GEMM_TC[1].0).ok()?;
@@ -851,6 +858,7 @@ impl Device {
             f32: stream.alloc_zeros::<f32>(1).map_err(dev)?,
             u16: stream.alloc_zeros::<u16>(1).map_err(dev)?,
             i32: stream.alloc_zeros::<i32>(1).map_err(dev)?,
+            overflowed: stream.alloc_zeros::<f32>(1).map_err(dev)?,
         };
         Ok(Self {
             ctx: ctx.clone(),
@@ -882,6 +890,7 @@ impl Device {
             tc_blk_g3,
             tc_blk_ab,
             tc_h16,
+            tc_half,
             tc_elem,
             dummies,
             sms: sm_count(ctx),
@@ -1368,6 +1377,16 @@ impl Device {
             (Some(f), Some((_, counts))) => Some((f, counts)),
             _ => None,
         }
+    }
+
+    /// [`HALF_TC`]'s entry `i` (128 threads) and the arrival words, when the module has them.
+    pub(crate) fn tc_half(&self, i: usize) -> Option<(&Kernel, &CudaSlice<u32>)> {
+        self.tc_half[i].as_ref().zip(self.tc_lay.as_ref().map(|(_, counts)| counts))
+    }
+
+    /// Whether the `Q4_K` and `Q6_K` expansions are here (they store `f16` on request).
+    pub(crate) fn dq_half_ready(&self) -> bool {
+        self.tc_kq4().is_some() && self.tc_kq6().is_some()
     }
 
     /// The block-tiled entries on four 64 x 64 warps (128 threads), when the module has them.
