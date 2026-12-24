@@ -27,6 +27,7 @@ use mylodon_core::kernel::activation::Gate;
 use mylodon_core::kernel::attention::Params;
 use mylodon_core::kernel::rms_norm::Variant;
 use mylodon_core::{Bf16, Element, Error, F16};
+use mylodon_kernels::Lowering;
 use mylodon_kernels::backend::{Backend, Buffer, HeadScreen, HeadWeight, NormAfter, Parked, Part};
 use mylodon_kernels::lora::{self, Adapter, Linear, Mlp, MlpSaved, Qkv, Weight};
 use mylodon_kernels::ops::{self, Attention};
@@ -1016,6 +1017,9 @@ pub struct Model<T: Wave> {
     /// the lookups, the greedy screen and the scores read it, each with the dense copy's bits. `embed`
     /// is then a placeholder.
     table: Option<mylodon_kernels::kq6::Kq6Buffers>,
+    /// An untied model's own word table held on the card as the file's `Q4_K` blocks
+    /// ([`embed_on_card`]): the lookups read them (`embed_kq4`), the same rows as `embed_host`'s.
+    embed_codes: Option<mylodon_kernels::kq4::Kq4Buffers>,
     /// Greedy decoding's head screen ([`Backend::try_head_screen`], a byte a head weight): made
     /// beside the first KV cache with room for it, never inside a captured step; `None` where it
     /// does not run.
@@ -1314,8 +1318,28 @@ pub fn serve_heads_from_codes() {
 
 /// On CUDA a dense head is screened in `int8` and its logits are what the conformance gates hold,
 /// so elsewhere there the codes head is the opt-in.
-fn head_codes_wanted(untied: bool) -> bool {
-    untied && SERVING_HEADS.load(std::sync::atomic::Ordering::Relaxed)
+fn head_codes_wanted(be: &Backend, untied: bool) -> bool {
+    !matches!(be.lowering(), Lowering::Nvptx | Lowering::Nvvm)
+                || (untied && SERVING_HEADS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// For a serving process: whether the next model loaded holds its own `Q4_K` word table (an untied
+/// model's) on the card as the file's blocks. Off until set: the caller knows whether they fit past
+/// all the model needs (`mylodon`'s `memory::word_table`), and where they do not the table is
+/// expanded in host memory, its rows uploaded, the same bits.
+pub fn hold_word_table_on_card(yes: bool) {
+    TABLE_ON_CARD.store(yes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Set by [`hold_word_table_on_card`].
+static TABLE_ON_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an untied model's own `Q4_K` word table goes on the card as its blocks: asked for
+/// ([`hold_word_table_on_card`]), the backend gathers from them, and a row is whole blocks.
+fn embed_on_card(be: &Backend, hidden: usize) -> bool {
+    TABLE_ON_CARD.load(std::sync::atomic::Ordering::Relaxed)
+        && be.embeds_from_kq4()
+        && hidden.is_multiple_of(256)
 }
 
 /// Whether a serving process ([`serve_heads_from_codes`]) holds a tied `Q6_K` word table as its
@@ -1516,9 +1540,18 @@ impl<T: Wave> Model<T> {
             .map_err(|_| Error::Format)?;
         let file = files.as_slice();
         let served_embed = kq4.and_then(|k| k.get("model.embed_tokens.weight"));
-        let codes_head = kq4.is_some() && head_codes_wanted(false);
+        let codes_head = kq4.is_some() && head_codes_wanted(&be, false);
         let (mut head_codes, mut table) = (None, None);
-        let (embed, embed_host) = if let (Some(&(ref raw, ty)), false) = (served_embed, cfg.tied) {
+        let mut embed_codes = None;
+        let (embed, embed_host) = if let (Some(&(ref raw, mylodon_ternary::gguf::TYPE_Q4_K)), false, true) =
+            (served_embed, cfg.tied, embed_on_card(&be, cfg.hidden))
+        {
+            // A served GGUF's own `Q4_K` embedding beside its own head (Llama 3.1 8B, Qwen3-8B,
+            // Mistral, Phi-3.5): its blocks on the card, gathered there (a quarter of the bytes the
+            // host's expansion held: 289 MB on the card against 1.05 GB of host memory on 8B).
+            embed_codes = Some(mylodon_kernels::kq4::upload(&be, raw, cfg.vocab * cfg.hidden)?);
+            (be.zeros::<T>(1)?, None)
+        } else if let (Some(&(ref raw, ty)), false) = (served_embed, cfg.tied) {
             // A served GGUF's own embedding beside its own head (the 8B): the lookups read it on
             // the host, so it is decoded there from the file's blocks, by the device kernels'
             // oracle (the same values).
@@ -1575,7 +1608,7 @@ impl<T: Wave> Model<T> {
         // blocks (the import leaves a served head out of the companion file).
         let served_head = kq4.and_then(|k| k.get("lm_head.weight")).filter(|_| !cfg.tied);
         let as_codes = match served_head {
-            Some(&(ref raw, ty)) if head_codes_wanted(true) => {
+            Some(&(ref raw, ty)) if head_codes_wanted(&be, true) => {
                 HeadCodes::upload(&be, raw, ty, cfg.vocab * cfg.hidden)?
             }
             _ => None,
@@ -1874,6 +1907,7 @@ impl<T: Wave> Model<T> {
             be,
             embed,
             embed_host,
+            embed_codes,
             lm_head,
             head_codes,
             table,
@@ -1919,8 +1953,11 @@ impl<T: Wave> Model<T> {
     /// The one sequence's offsets `[0, m]` where the attention needs them bound (Vulkan, whose
     /// unused slot would read as offsets), uploaded once per pass for every layer; elsewhere
     /// `None`, which the body reads as one sequence, with no upload at all.
-    fn offsets(&self, _: usize) -> Result<Option<Buffer<i32>>, Error> {
-        Ok(None)
+    fn offsets(&self, m: usize) -> Result<Option<Buffer<i32>>, Error> {
+        if self.be.lowering() != Lowering::SpirV {
+            return Ok(None);
+        }
+        Ok(Some(self.be.upload_scratch(&[0, i32::try_from(m).map_err(|_| Error::Geometry)?])?))
     }
 
     /// The attention of a pass over `m` tokens: `seqs` equal sequences back to back (with
@@ -2089,7 +2126,41 @@ impl<T: Wave> Model<T> {
         let mut q = be.scratch::<T>(m * hq)?;
         let shape = (c.heads, c.kv_heads, c.head_dim);
         let mut k_own = None;
-        let fused = false;
+        // A cached step (Llama-variant norms): each head's norm and the rope in one launch where the
+        // device has it, the key into its cache row (no backward reads the norms' saved state).
+        let fused = match (&l.qk_norm, ck.as_deref_mut()) {
+            (Some([qn, kn]), Some(ck)) if stepping && var == Variant::Llama => wave1::rope_norm_at(
+                be,
+                (past, m),
+                shape,
+                &q0,
+                &k0,
+                (qn, kn, c.rms_eps),
+                (tcos, tsin),
+                &mut q,
+                (ck, past * hkv),
+            )?,
+            // A prefill filling the cache, one sequence: the same launch from table row 0, the keys
+            // into a buffer of their own (the attention reads it; it is copied into the cache below),
+            // where the norms and the rope took three launches (no backward reads the saved state).
+            (Some([qn, kn]), Some(_))
+                if filling
+                    && var == Variant::Llama
+                    && batch.is_none()
+                    && (sh.rope.is_some() || at.seqs == 1) =>
+            {
+                let mut k = be.scratch::<T>(m * hkv)?;
+                let tables = sh.rope.map_or((tcos, tsin), |(c, s)| (c, s));
+                let done =
+                    wave1::rope_norm_at(be, (0, m), shape, &q0, &k0, (qn, kn, c.rms_eps), tables, &mut q, (&mut k, 0))?;
+                // Kept only if the launch ran: elsewhere the keys go the usual way (a view or a copy).
+                if done {
+                    k_own = Some(k);
+                }
+                done
+            }
+            _ => false,
+        };
         // Qwen3: each head's `q` and `k` normalised over `head_dim` before rope (rows of `d`).
         let qk = if fused {
             None
@@ -2153,10 +2224,16 @@ impl<T: Wave> Model<T> {
             }
         }
         let (mut attn, mut lse) = (be.scratch::<T>(m * hq)?, be.scratch::<f32>(m * c.heads)?);
-        let stored = false;
+        // Where the device has no views (Vulkan), a prefill's keys and values go into the cache and,
+        // as the attention's `f16` operand, in one launch just before it; the copies are skipped.
+        let mut stored = false;
         if !stepping && batch.is_none() {
             if filling && k_view.is_none() && v_view.is_none() {
                 drop((k_view, v_view));
+                if let (Some(ck), Some(cv), Some(k), Some(v)) = (ck.as_deref_mut(), cv.as_deref_mut(), &k_own, &v_own) {
+                    let shape = (m, c.heads, c.kv_heads, c.head_dim);
+                    stored = be.try_kv_store_half(shape, (k, v), (ck, cv), past * hkv)?;
+                }
                 let k: &Buffer<T> = k_own.as_ref().ok_or(Error::Format)?;
                 let v: &Buffer<T> = v_own.as_ref().ok_or(Error::Format)?;
                 ops::attention_forward(be, at, &q, k, v, &mut attn, &mut lse)?;
@@ -2227,7 +2304,14 @@ impl<T: Wave> Model<T> {
                 if !be.try_attn_decode(shape, at.p.scale, &q, ck, cv, &mut attn)? {
                     return Err(Error::LoweringUnavailable);
                 }
-            } else {
+            } else if !be.try_attn_decode_window(
+                (c.heads, c.kv_heads, c.head_dim, past + 1, m),
+                (at.p.scale, window),
+                &q,
+                ck,
+                cv,
+                &mut attn,
+            )? {
                 // A local layer past its window (Gemma 3): each query against its own last `window`
                 // keys, a view of the cache from there (query `i` sees keys `0..past + 1 + i`).
                 let qd = c.heads * c.head_dim;
@@ -2440,7 +2524,9 @@ impl<T: Wave> Model<T> {
             return self.embed_scaled(self.be.upload_scratch(&rows)?);
         }
         let mut out = self.be.scratch::<T>(ids.len() * hidden)?;
-        if let Some(q) = &self.table {
+        if let Some(q) = &self.embed_codes {
+            self.be.try_embed_kq4(hidden, bids, q.raw(), &mut out)?.then_some(()).ok_or(Error::LoweringUnavailable)?;
+        } else if let Some(q) = &self.table {
             self.be.try_embed_kq6(hidden, bids, q.raw(), &mut out)?.then_some(()).ok_or(Error::LoweringUnavailable)?;
         } else {
             ops::embed(&self.be, hidden, bids, &self.embed, &mut out)?;
@@ -2553,6 +2639,49 @@ impl<T: Wave> Model<T> {
             }
         };
         Ok((checkpoints, normed))
+    }
+
+    /// Every intermediate of every layer, as `f32` on the host, named `"{layer}.{tensor}"` in
+    /// execution order — for bisecting a disagreement between two lowerings to the first op.
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    #[doc(hidden)]
+    pub fn trace(&self, ids: &[i32]) -> Result<Vec<(String, Vec<f32>)>, Error> {
+        let be = &self.be;
+        let m = ids.len();
+        let bids = be.upload(ids)?;
+        let mut x = self.embedded(ids, &bids)?;
+        let host =
+            |b: &Buffer<T>| -> Result<Vec<f32>, Error> { Ok(be.download(b)?.iter().map(|v| v.to_f32()).collect()) };
+        let mut out = vec![("embed".to_owned(), host(&x)?)];
+        let cu = self.offsets(m)?;
+        let at = self.shape(m, 1, cu.as_ref(), None);
+        for (i, l) in self.layers.iter().enumerate() {
+            let (next, s) = self.layer_forward(l, &at, m, Input::Plain(x), None)?;
+            let Input::Plain(next) = next else { return Err(Error::Format) };
+            let (e, g) = s.bit.as_ref().map_or((&s.mlp.e, &s.mlp.g), |b| (&b.mlp.mlp.e, &b.mlp.mlp.g));
+            if let Some(b) = &s.bit {
+                out.push((format!("{i}.attn_n"), host(&b.attn_n)?));
+                out.push((format!("{i}.hn"), host(&b.mlp.hn)?));
+            }
+            for (name, b) in [
+                ("h1", &s.h1),
+                ("q", &s.q),
+                ("k", &s.k),
+                ("v", &s.v),
+                ("attn", &s.attn),
+                ("x2", &s.x2),
+                ("h2", &s.h2),
+                ("gate", e),
+                ("up", g),
+                ("out", &next),
+            ] {
+                out.push((format!("{i}.{name}"), host(b)?));
+            }
+            x = next;
+        }
+        Ok(out)
     }
 
     /// The next token of greedy decoding after `ids`: the last position's logits reduced to

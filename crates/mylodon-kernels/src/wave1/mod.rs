@@ -18,6 +18,7 @@ use mylodon_core::kernel::row::{ACT_FWD, RMS_FWD, ROPE};
 pub use mylodon_core::oracle::rope::RopeShape;
 use mylodon_core::{Bf16, Element, Error, F16};
 
+use crate::Lowering;
 use crate::backend::{Backend, Buffer, RowArgs, RowOp, Word};
 use crate::census::{ACT_QUANT, GEGLU_APPROX_BACKWARD, GEGLU_APPROX_FORWARD, GEGLU_EXACT_BACKWARD, GEGLU_EXACT_FORWARD, KernelCensus, RELU2_BACKWARD, RELU2_FORWARD, ROPE_APPLY, SWIGLU_BACKWARD, SWIGLU_FORWARD};
 
@@ -261,6 +262,31 @@ pub fn rope_pair_at<T: Wave>(
     be.try_rope_tc_at(pos, shape, q, k, tables, out_q, out_k)
 }
 
+/// [`rope_pair_at`] with each head of `q` and `k` first `RMSNorm`ed (Llama variant, weights `qn`,
+/// `kn`, `eps`; Qwen3's `q_norm` / `k_norm`), in one launch where the backend has it (Vulkan, fast
+/// mode): `Ok(false)`, having done nothing, elsewhere -- the caller runs the two norms and
+/// [`rope_pair_at`].
+///
+/// # Errors
+/// As [`Backend::try_rope_norm_at`].
+#[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
+pub fn rope_norm_at<T: Wave>(
+    be: &Backend,
+    pos: (usize, usize),
+    shape: (usize, usize, usize),
+    q: &Buffer<T>,
+    k: &Buffer<T>,
+    norms: (&Buffer<T>, &Buffer<T>, f32),
+    tables: (&Buffer<f32>, &Buffer<f32>),
+    out_q: &mut Buffer<T>,
+    out_k: (&mut Buffer<T>, usize),
+) -> Result<bool, Error> {
+    if !fast_elem() {
+        return Ok(false);
+    }
+    be.try_rope_norm_at(pos, shape, (q, k), norms, tables, out_q, out_k)
+}
+
 // ------------------------------------------------------------------------------ BitNet b1.58
 
 /// `BitNet` b1.58's activation quantiser on the device, a row a token: `y = r(clamp(round(x · s),
@@ -299,6 +325,9 @@ fn gate_census(kind: Gate, backward: bool) -> &'static KernelCensus {
     }
 }
 
+/// The row width [`act_forward_on`] launches on Vulkan: eight elements a lane.
+const ACT_SPLIT: usize = 256;
+
 /// Gated activation forward on the device: `h = r(gate(e)) · g`.
 ///
 /// # Errors
@@ -318,7 +347,9 @@ pub fn act_forward_on<T: Wave>(
         // Element-wise, so any row width gives the same values. On Vulkan a decode step's one
         // row was one 32-lane workgroup walking every element (a 9,728-wide SwiGLU, ~0.76 ms of a
         // Qwen3-4B step's ~100): there it runs as rows of `ACT_SPLIT` where the width allows.
-        let (lr, lc) = {
+        let (lr, lc) = if be.lowering() == Lowering::SpirV && cols > ACT_SPLIT && n.is_multiple_of(ACT_SPLIT) {
+            (n / ACT_SPLIT, ACT_SPLIT)
+        } else {
             (rows, cols)
         };
         let op = RowOp { p0: kind as u32, ..RowOp::new(ACT_FWD, lr, lc) };

@@ -5,10 +5,10 @@
 
 use mylodon_core::Error;
 use mylodon_core::kernel::quant4::TILE;
-use mylodon_core::kernel::row::{DQ_4BIT, DQ_NESTED};
+use mylodon_core::kernel::row::{DQ_4BIT, DQ_NESTED, GEMV_4BIT};
 
 use crate::backend::{Backend, Buffer, RowArgs, RowOp};
-use crate::census::DEQUANTIZE_4BIT;
+use crate::census::{DEQUANTIZE_4BIT, GEMV_4BIT as GEMV_CENSUS};
 use crate::wave1::Wave;
 
 /// A double-quant absmax: 8-bit codes on a 256-entry map, one `f32` absmax per nested block,
@@ -308,6 +308,39 @@ pub fn dequantize_4bit_on<T: Wave>(be: &Backend, q: &Quant4Buffers, out: &mut Bu
     )?;
     let n = q.numel as u64;
     DEQUANTIZE_4BIT.record(be.lowering(), 1, n, (q.bytes() + q.numel * <T as mylodon_core::Element>::BYTES) as u64);
+    Ok(())
+}
+
+/// `gemv_4bit`: `y = W · x` with `W` the 4-bit `[rows, cols]` tensor, dequantised on the fly.
+///
+/// # Errors
+/// Shape errors, launch errors.
+pub fn gemv_4bit_on<T: Wave>(
+    be: &Backend,
+    q: &Quant4Buffers,
+    rows: usize,
+    cols: usize,
+    x: &Buffer<T>,
+    y: &mut Buffer<T>,
+) -> Result<(), Error> {
+    if rows.checked_mul(cols) != Some(q.numel) || x.len() != cols || y.len() != rows {
+        return Err(Error::ShapeMismatch);
+    }
+    let op = RowOp { p0: u32w(q.blocksize)?, ..RowOp::new(GEMV_4BIT, rows, cols) };
+    be.launch(
+        rows,
+        op,
+        RowArgs {
+            a: Some(x),
+            ia: Some(&q.packed),
+            fa: Some(&*q.absmax),
+            fb: Some(&*q.lut),
+            d: Some(y),
+            ..RowArgs::default()
+        },
+    )?;
+    let t = <T as mylodon_core::Element>::BYTES;
+    GEMV_CENSUS.record(be.lowering(), rows as u64, q.numel as u64, (q.bytes() + (rows + cols) * t) as u64);
     Ok(())
 }
 

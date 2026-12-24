@@ -5,6 +5,7 @@ pub mod activation;
 pub mod attention;
 pub mod bitnet;
 pub mod gemm;
+pub mod kquant;
 pub mod quant4;
 pub mod rms_norm;
 pub mod row;

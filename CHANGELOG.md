@@ -3,6 +3,22 @@
 Mylodon follows semantic versioning. Below 1.0, a minor release (0.x) may change the command line, the HTTP
 extensions or the library's API; a patch release (0.x.y) does not.
 
+## 0.2.0 - 2026-12-24
+
+- Added: Vulkan, experimental, as a build option (`--features vulkan`). One reply at a time, on
+  the same model families and file formats as CUDA, mostly slower than CUDA on the same card. Tested on one NVIDIA
+  card; AMD cards have not been tried, and Intel cards are refused. A card we have not tested must answer a known
+  question before the server starts. NVIDIA users stay on CUDA.
+- Less host memory for `Q4_K_M` files whose input and output word tables are separate: about 1.2 GB less on
+  Qwen3-8B, 1.05 GB on Llama 3.1 8B, 270 MB on Mistral 7B and 200 MB on Phi-3.5 mini. The input table is now read
+  on the card as the file holds it, which takes 350, 300, 75 and 55 MB of card memory. Where the card has no room
+  to spare for it, it stays in host memory as before, so a model that fitted still fits.
+- Faster: agents on one session (`--sessions 1`). A request that offers tools or asks for JSON now keeps the
+  conversation the card already holds, where it used to read it all again. On Qwen3-4B at about 5,000 tokens the wait
+  before an answer went from 2.1 s to between 0.3 and 0.5 s, with the same replies.
+- Faster: one chat on Phi-3.5 mini in `Q4_K_M`, by about 6% on an RTX 4060 Laptop GPU.
+- Unchanged: through CUDA, replies are 0.1.3's, word for word, in every check.
+
 ## 0.1.3 - 2026-12-20
 
 - Faster: long prompts, on every family. Prompts of 512 tokens and more run their matrix products on half-precision

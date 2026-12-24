@@ -178,6 +178,12 @@ pub static DEQUANTIZE_TERNARY: KernelCensus = KernelCensus::new(
     &["mylodon_kernels::ternary::dequantize_ternary_on", "mylodon_kernels::ternary::dequantize_ternary_t_on"],
 );
 
+pub static GEMV_4BIT: KernelCensus = KernelCensus::new(
+    "quant::gemv_4bit",
+    &[],
+    &["mylodon_kernels::quant4::gemv_4bit_on"],
+);
+
 /// `attention::forward` — flash attention (causal, sliding, varlen, softcap, GQA).
 pub static ATTENTION_FORWARD: KernelCensus = KernelCensus::new(
     "attention::forward",

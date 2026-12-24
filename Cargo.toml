@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -24,15 +24,15 @@ homepage = "https://www.mata.network/"
 authors = ["Remade With Rust"]
 
 [workspace.dependencies]
-mylodon-alloc = { path = "crates/mylodon-alloc", version = "0.1.3", default-features = false }
-mylodon-core = { path = "crates/mylodon-core", version = "0.1.3", default-features = false }
-mylodon-data = { path = "crates/mylodon-data", version = "0.1.3", default-features = false }
-mylodon-gguf = { path = "crates/mylodon-gguf", version = "0.1.3", default-features = false }
-mylodon-kernels = { path = "crates/mylodon-kernels", version = "0.1.3", default-features = false }
-mylodon-models = { path = "crates/mylodon-models", version = "0.1.3", default-features = false }
-mylodon-quant = { path = "crates/mylodon-quant", version = "0.1.3", default-features = false }
-mylodon-engine = { path = "crates/mylodon-engine", version = "0.1.3", default-features = false }
-mylodon_ternary = { path = "crates/mylodon_ternary", version = "0.1.3", default-features = false }
+mylodon-alloc = { path = "crates/mylodon-alloc", version = "0.2.0", default-features = false }
+mylodon-core = { path = "crates/mylodon-core", version = "0.2.0", default-features = false }
+mylodon-data = { path = "crates/mylodon-data", version = "0.2.0", default-features = false }
+mylodon-gguf = { path = "crates/mylodon-gguf", version = "0.2.0", default-features = false }
+mylodon-kernels = { path = "crates/mylodon-kernels", version = "0.2.0", default-features = false }
+mylodon-models = { path = "crates/mylodon-models", version = "0.2.0", default-features = false }
+mylodon-quant = { path = "crates/mylodon-quant", version = "0.2.0", default-features = false }
+mylodon-engine = { path = "crates/mylodon-engine", version = "0.2.0", default-features = false }
+mylodon_ternary = { path = "crates/mylodon_ternary", version = "0.2.0", default-features = false }
 
 # A program that depends on Mylodon from git repeats these lines in its own workspace: a
 # dependency's patches are not applied.

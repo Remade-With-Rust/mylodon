@@ -86,7 +86,7 @@ impl Kq4Buffers {
     }
 
     /// The blocks' words on the device (for a product written at an offset:
-    /// `crate::backend::Backend::try_gemv_kq_at`).
+    /// [`crate::backend::Backend::try_gemv_kq_at`]).
     #[must_use]
     pub fn raw(&self) -> &crate::backend::Buffer<i32> {
         &self.raw
@@ -114,7 +114,70 @@ pub fn upload(be: &Backend, raw: &[u8], numel: usize) -> Result<Kq4Buffers, Erro
     Ok(Kq4Buffers { raw: be.upload_le_words(raw)?, numel })
 }
 
-/// [`upload`] of a `[n, k]` tensor, its length checked against its shape.
+/// Rows of a group in [`by_lane`]'s order.
+pub const LANE_ROWS: usize = 16;
+
+/// A `[n, k]` tensor's blocks in the order the Vulkan kernels' lanes read them: for each 16 rows and 256 of
+/// `k`, the rows' 16 headers (16 bytes each), then for each 64 of `k` the rows' 32 code units of 16 bytes,
+/// a row's two side by side. A subgroup of the prompt's product then loads 512 bytes in one piece, where the
+/// file's order has them in 16 places. The same size and the same bytes, moved.
+///
+/// # Errors
+/// [`Error::ShapeMismatch`] unless `raw` is `n · k / 256` blocks, `n` a multiple of 16 and `k` of 256.
+pub fn by_lane(raw: &[u8], (n, k): (usize, usize)) -> Result<Vec<u8>, Error> {
+    const UNIT: usize = 16;
+    const UNITS: usize = BLOCK / UNIT;
+    let blocks = k / VALUES;
+    if !n.is_multiple_of(LANE_ROWS) || !k.is_multiple_of(VALUES) || n * blocks == 0 || raw.len() != n * blocks * BLOCK {
+        return Err(Error::ShapeMismatch);
+    }
+    let mut out = vec![0u8; raw.len()];
+    // A group of rows is one stretch of both, so the threads share nothing.
+    let stretch = LANE_ROWS * blocks * BLOCK;
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(8);
+    let share = (n / LANE_ROWS).div_ceil(threads) * stretch;
+    std::thread::scope(|scope| {
+        for (to, from) in out.chunks_mut(share).zip(raw.chunks(share)) {
+            scope.spawn(move || {
+                for (to, from) in to.chunks_exact_mut(stretch).zip(from.chunks_exact(stretch)) {
+                    for (i, block) in from.as_chunks::<BLOCK>().0.iter().enumerate() {
+                        let (r, b) = (i / blocks, i % blocks);
+                        let group = &mut to[b * LANE_ROWS * BLOCK..][..LANE_ROWS * BLOCK];
+                        for (u, unit) in block.as_chunks::<UNIT>().0.iter().enumerate().take(UNITS) {
+                            let at = if u == 0 {
+                                r
+                            } else {
+                                LANE_ROWS + (u - 1) / 2 * 2 * LANE_ROWS + 2 * r + (u - 1) % 2
+                            };
+                            group[at * UNIT..][..UNIT].copy_from_slice(unit);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok(out)
+}
+
+/// Whether a block of `raw` (file blocks) has a `d` or a sub-block's scale `d · sc` of a quarter or more, in size:
+/// past what the Vulkan prompt tiles' cheap unpacking carries (`2^18` times it must stay in `f16`). NaN counts.
+#[must_use]
+pub fn wide_scales(raw: &[u8]) -> bool {
+    raw.as_chunks::<BLOCK>().0.iter().any(|b| {
+        let d = F16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32().abs();
+        // The scales are below 64: only a block whose `d` could pass needs its own looked at.
+        let largest = |b: &[u8; BLOCK]| {
+            (0..4).map(|j| (b[4 + j] & 63).max((b[12 + j] & 15) | ((b[4 + j] >> 6) << 4))).max().unwrap_or(0)
+        };
+        // Written so that a NaN is not small.
+        let small = |v: f32| v < 0.2499;
+        !small(d * 63.0) && !small(d * f32::from(largest(b)).max(1.0))
+    })
+}
+
+/// [`upload`] of a `[n, k]` tensor, in the order its backend's kernels read best: [`by_lane`]'s on Vulkan where
+/// [`Backend::reads_lane_order`], else the file's. Every Vulkan kernel that reads the blocks knows which by the
+/// buffer itself, and one that cannot read it fails rather than misread it.
 ///
 /// # Errors
 /// As [`upload`].
@@ -126,6 +189,15 @@ pub fn upload_rows(be: &Backend, raw: &[u8], (n, k): (usize, usize)) -> Result<K
     }
     if !numel.is_multiple_of(VALUES) || raw.len() != numel / VALUES * BLOCK {
         return Err(Error::ShapeMismatch);
+    }
+    // The prompt's product takes whole tiles of 64 columns, so a tensor without them stays as it is.
+    if be.reads_lane_order()
+        && crate::lora::served_by_codes()
+        && n.is_multiple_of(64)
+        && k.is_multiple_of(VALUES)
+        && let Some(raw) = be.upload_lane_order(&by_lane(raw, (n, k))?, wide_scales(raw))?
+    {
+        return Ok(Kq4Buffers { raw, numel });
     }
     upload(be, raw, numel)
 }

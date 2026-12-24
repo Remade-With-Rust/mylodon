@@ -60,6 +60,7 @@ fn run() -> Result<(), String> {
     let path = std::path::Path::new(&gguf);
     let name = name
         .unwrap_or_else(|| path.file_stem().map_or_else(|| "model".to_owned(), |s| s.to_string_lossy().into_owned()));
+    mylodon::on_notice(|text| eprintln!("mylodon: {text}"));
     let model = Arc::new(mylodon::Model::open(path, &options)?);
     let listener = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| format!("{host}:{port}: {e}"))?;
     eprintln!(

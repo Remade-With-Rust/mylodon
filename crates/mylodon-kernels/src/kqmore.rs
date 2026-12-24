@@ -152,7 +152,7 @@ pub fn upload(be: &Backend, kind: KqMore, raw: &[u8], numel: usize) -> Result<Kq
         KqMore::Q8 => be.upload_le_words(&relay_q8(raw)?)?,
         KqMore::Q5 => be.upload_le_words(raw)?,
     };
-    let cuda = true;
+    let cuda = matches!(be.lowering(), crate::Lowering::Nvptx | crate::Lowering::Nvvm);
     Ok(KqMoreBuffers { raw: words, numel, kind, host: (!cuda).then(|| raw.to_vec()) })
 }
 
@@ -169,12 +169,19 @@ pub fn dequantize_on<T: Wave>(be: &Backend, q: &KqMoreBuffers, out: &mut Buffer<
         return Ok(());
     }
     let Some(host) = &q.host else { return Err(Error::LoweringUnavailable) };
+    if be.lowering() == crate::Lowering::SpirV {
+        crate::slow::note(
+            "a weight unpacked on the CPU and sent to the card ({a} weights, {b} a block)",
+            q.numel,
+            q.kind.values(),
+        );
+    }
     let wide: Vec<T> = dequantize_host(q.kind, host)?.into_iter().map(T::from_f32).collect();
     be.write(out, &wide)
 }
 
 /// `y = W · x` for one token, `W` this `[n, k]` tensor read in place. `Ok(false)` where that does
-/// not run (off CUDA, not `bf16`): the caller expands the weight.
+/// not run (the CPU, exact mode on Vulkan, not `bf16`): the caller expands the weight.
 ///
 /// # Errors
 /// Shape errors, launch errors.

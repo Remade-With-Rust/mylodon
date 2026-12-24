@@ -2,7 +2,7 @@
 //! card checked before that: so a machine that cannot run the model is told why in a sentence,
 //! and nothing is loaded only to fail half-way.
 
-use mylodon_ternary::gguf::{Gguf, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
+use mylodon_ternary::gguf::{Gguf, TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_Q4_K, TYPE_Q5_0, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 
 /// The oldest cards served: bf16 tensor cores (`mma.sync` on bf16) arrived with compute
 /// capability 8.0 (Ampere: RTX 30 series, A100).
@@ -93,8 +93,8 @@ pub fn need_chunked(file: &[u8], max_seq: usize, chunked: bool) -> Result<Need, 
         let bytes = t.byte_len().unwrap_or(0) as u64;
         let held = match (t.name.as_str(), t.ty) {
             // The embedding: when it is also the head (tied), its `Q6_K` blocks as the engine holds
-            // them, another type expanded to bf16; read on the host, row by row, when the file has
-            // its own head.
+            // them, another type expanded to bf16; when the file has its own head, read on the host
+            // row by row, or held on the card where there is room past all of this ([`word_table`]).
             ("token_embd.weight", ty) => {
                 vocab = n / hidden.max(1);
                 match (tied, ty) {
@@ -130,6 +130,74 @@ pub fn need_chunked(file: &[u8], max_seq: usize, chunked: bool) -> Result<Need, 
     let need = Need { weights, kv_cache, working };
     need.weights.checked_add(need.kv_cache).and_then(|w| w.checked_add(need.working)).ok_or_else(implausible)?;
     Ok(need)
+}
+
+/// The card memory `file`'s own word table takes as its blocks, where the engine can look words up
+/// in them there: a model with separate input and output tables, the input one `Q4_K` with whole
+/// blocks a row. 0 for any other file. Not part of [`need`]: a table that does not fit past it
+/// stays in host memory (as bf16, seven times the bytes), and the replies are the same.
+#[must_use]
+pub fn word_table(file: &[u8]) -> u64 {
+    let Ok(g) = Gguf::parse_lazy(file) else { return 0 };
+    match (g.tensor("token_embd.weight"), g.tensor("output.weight")) {
+        (Some(t), Some(_)) if t.ty == TYPE_Q4_K && t.dims.first().is_some_and(|k| k.is_multiple_of(256)) => {
+            t.byte_len().unwrap_or(0) as u64
+        }
+        _ => 0,
+    }
+}
+
+/// The model families served through Vulkan, as `general.architecture` names them.
+const VULKAN_FAMILIES: [&str; 5] = ["qwen3", "llama", "mistral", "phi3", "gemma3"];
+
+/// Whether `file` is one Mylodon serves through Vulkan: a family and weight formats that have their
+/// kernels there. By the matrices a reply multiplies, so a word table of another format is no reason
+/// to refuse (it is expanded once, and [`need`] counts it so), and nor is `Q5_0`, which every card
+/// serves expanded to bf16.
+///
+/// # Errors
+/// A sentence for the user: what the file has that is not served, and what is.
+pub(crate) fn vulkan_serves(file: &[u8]) -> Result<(), String> {
+    let g = Gguf::parse_lazy(file).map_err(|e| format!("not a GGUF this engine reads: {e:?}"))?;
+    let arch = g.get("general.architecture").and_then(|v| v.as_str()).ok_or("no general.architecture")?;
+    let matrices = g.tensors.iter().filter(|t| t.dims.len() > 1).map(|t| (t.name.as_str(), t.ty));
+    vulkan_takes(arch, matrices)
+}
+
+/// [`vulkan_serves`] of a family and its matrices' names and types.
+fn vulkan_takes<'a>(arch: &str, matrices: impl Iterator<Item = (&'a str, u32)>) -> Result<(), String> {
+    if !VULKAN_FAMILIES.contains(&arch) {
+        return Err(format!(
+            "{arch:?} models are not served through Vulkan yet (Qwen3, Llama 3, Mistral, Phi-3 / Phi-4-mini and \
+             Gemma 3 are)"
+        ));
+    }
+    let other = matrices
+        .filter(|(name, _)| *name != "token_embd.weight")
+        .find(|(_, ty)| !matches!(*ty, TYPE_Q4_K | TYPE_Q5_0 | TYPE_Q5_K | TYPE_Q6_K | TYPE_Q8_0));
+    other.map_or(Ok(()), |(name, ty)| {
+        Err(format!(
+            "some of its weights are {} ({name}), which has no Vulkan kernels: Q4_K_M, Q5_K_M, Q6_K and Q8_0 files are \
+             served",
+            type_name(ty)
+        ))
+    })
+}
+
+/// A GGUF tensor type as file names spell it.
+fn type_name(ty: u32) -> String {
+    match ty {
+        TYPE_F32 => "F32".to_owned(),
+        TYPE_F16 => "F16".to_owned(),
+        TYPE_BF16 => "BF16".to_owned(),
+        other => format!("GGUF type {other}"),
+    }
+}
+
+/// Whether a word table of `table` bytes goes on the card beside a model that takes `need`, of the
+/// `room` it may use.
+pub(crate) fn table_fits(need: Need, table: u64, room: u64) -> bool {
+    table > 0 && need.total().saturating_add(table) <= room
 }
 
 /// The new ids a pass takes at once (`mylodon`'s `PREFILL_CHUNK`): a longer prompt runs in

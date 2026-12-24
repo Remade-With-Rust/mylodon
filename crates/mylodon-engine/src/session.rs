@@ -171,6 +171,23 @@ impl GpuSession {
         crate::Pool::new(&self.model, &self.tokenizer, &mut self.chat, slots, self.max_seq)
     }
 
+    /// The model as a pool of one reply on this session's own cache, with what it holds (made if there
+    /// is none), so a conversation that goes back and forth between the two keeps its positions and
+    /// the card holds one cache, not two. Give it back with [`crate::Pool::into_cache`] and
+    /// [`Self::keep`]; a pool dropped instead takes the conversation with it.
+    ///
+    /// # Errors
+    /// As [`crate::Pool::new`].
+    pub fn pool_of_one(&mut self) -> Result<crate::Pool<'_>, String> {
+        let cache = self.cache.take();
+        crate::Pool::of_one(&self.model, &self.tokenizer, &mut self.chat, cache, self.max_seq)
+    }
+
+    /// Keep `cache` for the next turn.
+    pub fn keep(&mut self, cache: Option<KvCache<Bf16>>) {
+        self.cache = cache;
+    }
+
     /// Forget the conversation the cache holds (the next turn runs its whole prompt).
     pub fn reset(&mut self) {
         self.cache = None;

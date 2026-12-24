@@ -224,6 +224,33 @@ impl<'m> Pool<'m> {
         Ok(Self { model, tokenizer, chat, slots: s, max_seq, batch: None, logits: Vec::new(), lag: None })
     }
 
+    /// One slot on `cache`, with what it holds of an earlier conversation (`None`: a new one of
+    /// `max_seq` positions). [`Self::into_cache`] gives it back.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub(crate) fn of_one(
+        model: &'m Model<Bf16>,
+        tokenizer: &'m HfTokenizer,
+        chat: &'m mut Chat,
+        cache: Option<KvCache<Bf16>>,
+        max_seq: usize,
+    ) -> Result<Self, String> {
+        let Some(cache) = cache else { return Self::new(model, tokenizer, chat, 1, max_seq) };
+        let slots = vec![Slot { cache, encoder: Encoder::new(tokenizer), turn: None }];
+        Ok(Self { model, tokenizer, chat, slots, max_seq, batch: None, logits: Vec::new(), lag: None })
+    }
+
+    /// The first slot's cache, for the next conversation's turn ([`crate::GpuSession::keep`]): `None`
+    /// while a reply is in flight.
+    #[must_use]
+    pub fn into_cache(mut self) -> Option<KvCache<Bf16>> {
+        if self.busy() || self.lag.is_some() || self.slots.is_empty() {
+            return None;
+        }
+        Some(self.slots.swap_remove(0).cache)
+    }
+
     /// How many replies it holds at once.
     #[must_use]
     pub fn slots(&self) -> usize {

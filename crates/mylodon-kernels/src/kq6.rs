@@ -81,7 +81,7 @@ impl Kq6Buffers {
     }
 
     /// The blocks' words on the device (for a product written at an offset:
-    /// `crate::backend::Backend::try_gemv_kq_at`).
+    /// [`crate::backend::Backend::try_gemv_kq_at`]).
     #[must_use]
     pub fn raw(&self) -> &crate::backend::Buffer<i32> {
         &self.raw

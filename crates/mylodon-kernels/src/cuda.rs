@@ -335,7 +335,7 @@ pub const H16_TC: [&str; 3] = ["gemm_tc_f16_blk_w64", "gemm_tc_f16_blk_nn_w64_ab
 pub const HALF_TC: [&str; 2] = ["gemm_tc_h16_blk_w64m", "gemm_tc_h16_blk_w64m_g3"];
 
 /// The 4-bit forward's 128-register twin, its grouped form, and the adapters' scatter.
-pub const MORE_TC: [&str; 138] = [
+pub const MORE_TC: [&str; 139] = [
     "gemm_tc_q4_tail_r128",
     "gemm_tc_q4_group",
     "scatter_u16",
@@ -474,6 +474,7 @@ pub const MORE_TC: [&str; 138] = [
     "head_q8_verify_kq6",
     "head_kq6_mr2_f32",
     "embed_kq6",
+    "embed_kq4",
 ];
 
 /// How many warp tiles a split [`GEMM_TC_LAY`] launch may have: one arrival counter each.
@@ -627,7 +628,7 @@ pub struct Device {
     tc_q4_group: Option<Kernel>,
     /// `scatter_u16` (one packed buffer into many: the adapters' refresh), `gather_u16` (many
     /// into one: a backward's gradients), `argmax_bf16` (greedy decoding's next token).
-    tc_util: [Option<Kernel>; 136],
+    tc_util: [Option<Kernel>; 137],
     /// `gemm_tc_bf16_split`: the 32 x 64 entry with `K` split across blocks.
     tc_split: Option<Kernel>,
     /// `gemm_tc_bf16_blk`: 128 x 128 block tiles, both operands through shared memory.
@@ -1471,6 +1472,11 @@ impl Device {
     pub(crate) fn tc_table_kq6(&self) -> Option<[&Kernel; 4]> {
         let f = |i: usize| self.tc_util[132 + i].as_ref();
         Some([f(0)?, f(1)?, f(2)?, f(3)?])
+    }
+
+    /// `embed_kq4` (an untied word table's rows from its `Q4_K` blocks), when the module has it.
+    pub(crate) fn tc_embed_kq4(&self) -> Option<&Kernel> {
+        self.tc_util[136].as_ref()
     }
 
     /// `embed_u16` (the embedding lookup a 16-byte vector a thread), when the module has it.

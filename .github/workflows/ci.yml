@@ -21,6 +21,7 @@ jobs:
       - run: rustup toolchain install
       # The driver is loaded at run time, so this builds without a GPU or a CUDA toolkit.
       - run: cargo build --workspace --features mylodon/cuda --locked
+      - run: cargo check -p mylodon-serve --no-default-features --features vulkan --locked
       - name: The JSON patch reached the whole graph
         shell: bash
         run: cargo tree -i serde_json --locked | head -1 | grep -q rusty_json_turbo
@@ -34,7 +35,7 @@ jobs:
         env:
           CC: /bin/false
           CXX: /bin/false
-        run: cargo check -p mylodon-serve --locked
+        run: cargo check -p mylodon-serve --features vulkan --locked
 
   deny:
     runs-on: ubuntu-latest

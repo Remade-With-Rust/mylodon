@@ -11,7 +11,7 @@
 
 # Mylodon
 
-## A GGUF model server for NVIDIA GPUs, remade in Rust.
+## A GGUF model server for NVIDIA GPUs, remade in Rust. Vulkan is experimental.
 
 **One binary, OpenAI's chat-completions API, your GGUF file.** Streaming, tool calls that cannot be
 malformed, JSON-schema output, many chats at once, and every batched reply identical to the same reply
@@ -19,7 +19,7 @@ generated alone. No C toolchain, no Python, no CUDA toolkit: the GPU driver is l
 kernels are compiled in.
 
 ```sh
-cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.1.3 --locked mylodon-serve
+cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.2.0 --locked mylodon-serve
 mylodon serve Qwen3-4B-Q4_K_M.gguf --port 8080
 ```
 
@@ -55,9 +55,22 @@ The comparison with llama.cpp was made on v0.1.0. Since then:
 - **v0.1.2:** several chats at once are faster in Q5_K_M and Q8_0 and on Phi-3.5, long prompts are faster on
   Phi-3.5 and Gemma 3, and most files take less card memory.
 - **v0.1.3:** long prompts are faster on every family, and Q6_K replies are faster.
+- **v0.2.0:** models with separate input and output word tables (Llama 3.1 8B, Qwen3-8B, Mistral 7B, Phi-3.5)
+  take up to 1.2 GB less host memory in Q4_K_M, agents on one session no longer have their conversation read
+  again at each tool request, and there is an experimental Vulkan build.
 
-Neither has been run against llama.cpp yet; a new comparison will follow. The [changelog](CHANGELOG.md) has the
-details.
+Of these, only v0.1.2's chats at once have been run against llama.cpp again: the same laptop and llama.cpp build,
+2 runs each, every test disturbed by heat or other programs. Read them as rough:
+
+| Chats at once: tok/s, v0.1.2 | Mylodon | llama.cpp | Mylodon / llama.cpp |
+|---|---:|---:|---:|
+| Qwen3-4B Q5_K_M, 4 chats | 225.3 | 234.3 | 0.96x |
+| Qwen3-4B Q5_K_M, 16 chats | 589.4 | 552.0 | 1.07x |
+| Qwen3-4B Q8_0, 8 chats | 274.0 | 280.5 | 0.98x |
+| Phi-3.5 mini Q4_K_M, 8 chats | 476.8 | 426.1 | 1.12x |
+
+Gemma 3's chats still take turns, and stay far behind. A full new comparison will follow. The
+[changelog](CHANGELOG.md) has the details.
 
 In v0.1.0's comparison:
 
@@ -132,8 +145,38 @@ output.
 - **Files:** GGUF `Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`; the quantised weights are read where the file holds
   them.
 - **Cards:** NVIDIA with bf16 tensor cores (RTX 30 / 40 class, compute capability 8.0 and up), through the
-  CUDA driver (11.4 or newer). Measured on Windows and on Linux under WSL2. Not RTX 20-series, other vendors'
-  cards, or a CPU.
+  CUDA driver (11.4 or newer). Measured on Windows and on Linux under WSL2. Not RTX 20-series, or a CPU.
+- **Other cards, through Vulkan:** experimental, and a build option; see below.
+
+## Vulkan (experimental)
+
+```sh
+# Vulkan only, for a machine without an NVIDIA card:
+cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.2.0 --locked mylodon-serve --no-default-features --features vulkan
+# Both; `MYLODON_GPU=vulkan` then picks Vulkan where CUDA would run:
+cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.2.0 --locked mylodon-serve --features vulkan
+```
+
+- **Tested on one card:** an RTX 4060 Laptop GPU, on Windows. **AMD cards have not been tried**, and may be
+  refused or slow. If you have one, an issue with what `mylodon serve` printed helps.
+- **Intel cards are refused:** the kernels give wrong answers on them.
+- **A card we have not tested has to answer a known question** before the server starts. If the answer is
+  wrong, the server stops and says so.
+- **Files:** the families and the four formats above. Anything else is refused before it loads.
+- **Mostly slower than CUDA on the same card,** measured with one chat on the RTX 4060:
+  - Replies in `Q4_K_M` run from level (Llama 3.1 8B, Mistral 7B, Qwen3-8B) to about 20% slower (Llama 3.2 1B).
+    Gemma 3 1B runs at under a third of the speed.
+  - Replies on Qwen3-4B are about 7% slower in `Q6_K` and 16% slower in `Q5_K_M`; on Llama 3.2 1B in `Q8_0` they
+    run at half the speed.
+  - Prompts of about 200 tokens are level in `Q4_K_M` and `Q6_K` on Llama, Qwen3 and Mistral, and up to 1.6 times
+    slower on Phi and Gemma 3 4B. In `Q5_K_M` and `Q8_0` they take 3 to 4 times as long.
+  - Prompts of 5,000 tokens and more take about 1.5 times as long on Qwen3-4B, and longer on Phi.
+- **One reply at a time.** Several at once need CUDA in this release.
+- **The first start compiles the kernels**, which can take a minute or more. They are then kept in
+  `mylodon/vk-cache` under your user cache folder, or in `MYLODON_VK_CACHE_DIR`.
+- **The first prompt after a start can take several seconds** on a newly installed build (3 to 8 s measured on
+  Qwen3-4B); from the second prompt it is at full speed.
+- **With more than one card,** `MYLODON_VK_ADAPTER` picks one by part of its name.
 
 ## For agents
 
@@ -170,7 +213,7 @@ patches. A program that uses the library repeats them in its own workspace:
 
 ```toml
 [dependencies]
-mylodon = { git = "https://github.com/Remade-With-Rust/mylodon", tag = "v0.1.3", features = ["cuda"] }
+mylodon = { git = "https://github.com/Remade-With-Rust/mylodon", tag = "v0.2.0", features = ["cuda"] }
 
 [patch.crates-io]
 serde_json = { git = "https://github.com/Remade-With-Rust/rusty_json_turbo", branch = "master" }
@@ -195,8 +238,8 @@ The library declares no global allocator; a program chooses its own.
 
 ## What is in this repository
 
-The whole engine and server in Rust, and the GPU kernels as the compiled PTX the binary embeds
-(`kernels/*.ptx`). The kernels' Rust source, the test suite and the benchmark tooling are developed
+The whole engine and server in Rust, and the GPU kernels as the binary embeds them: compiled PTX
+and SPIR-V (`kernels/`), and WGSL (`crates/mylodon-kernels/src/wgsl`). The compiled kernels' Rust source, the test suite and the benchmark tooling are developed
 elsewhere and are not here.
 
 ## The Remade With Rust ecosystem

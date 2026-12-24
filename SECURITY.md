@@ -12,7 +12,8 @@ window before any public write-up.
   out-of-bounds device access reachable from the public API is a vulnerability.
 - **Supply chain.** `cargo deny check` enforces `deny.toml`: no copyleft licence, no unknown git source, no crate
   that compiles C.
-- **Run-time loading.** Only the GPU driver (`libcuda` / `nvcuda.dll`) is loaded dynamically. Any other library
+- **Run-time loading.** Only the GPU driver (`libcuda` / `nvcuda.dll`, or the Vulkan loader in a `vulkan` build) is
+  loaded dynamically. Any other library
   resolved at run time is a defect.
 
 ## What Mylodon does not do

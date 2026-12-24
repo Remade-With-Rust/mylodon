@@ -23,6 +23,10 @@ pub mod wave1;
 #[allow(unsafe_code)]
 pub mod cuda;
 
+#[cfg(feature = "vulkan")]
+#[allow(unsafe_code)]
+pub mod vulkan;
+
 pub use mylodon_core::{Bf16, Element, Error};
 
 /// A way of running a kernel body.
@@ -66,7 +70,7 @@ impl Lowering {
             Lowering::Cpu => true,
             Lowering::Nvptx => cfg!(feature = "cuda"),
             Lowering::Nvvm => false,
-            Lowering::SpirV => false,
+            Lowering::SpirV => cfg!(feature = "vulkan"),
         }
     }
 

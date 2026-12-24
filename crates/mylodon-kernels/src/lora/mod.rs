@@ -19,11 +19,12 @@ use mylodon_core::kernel::activation::Gate;
 use mylodon_core::kernel::rms_norm::Variant;
 use mylodon_core::{Error, F16};
 
+use crate::Lowering;
 use crate::backend::{Backend, Buffer, NormAfter, TcKind};
 use crate::census::{LORA_MLP_FORWARD, LORA_QKV_FORWARD, LORA_W_FORWARD};
 use crate::kqmore::KqMore;
 use crate::ops::{gemm_nt, gemm_nt_lora};
-use crate::quant4::{Quant4Buffers, dequantize_4bit_on};
+use crate::quant4::{Quant4Buffers, dequantize_4bit_on, gemv_4bit_on};
 use crate::wave1::{self, Wave};
 
 /// The frozen weight of a linear: 4-bit (dequantised per call, as `fast_dequantize` does) or
@@ -222,11 +223,12 @@ impl<T: Wave> Linear<T> {
         // Off CUDA the many-token launches give way at once where Vulkan has the `f16`
         // tensor-core prefill, and at 64 tokens where it does not (there the alternative tiles the
         // expanded weight without tensor cores): `served_many_rows`.
-        let cuda = true;
+        let cuda = matches!(be.lowering(), Lowering::Nvptx | Lowering::Nvvm);
         let many = match (cuda, in_batched()) {
             (true, true) => served_many().max(16),
             (true, false) => served_many(),
             // Weights in the lane order have no row entry: past the few-token products, the tile.
+            (false, _) if matches!(&self.w, Weight::Kq4(q) if be.in_lane_order(q.raw())) => be.few_tokens(),
             // `Q5_K` and `Q8_0` have no tensor-core product here: past the groups the weight is expanded.
             (false, _) if matches!(&self.w, Weight::KqMore(_)) && be.has_tensor_core_prefill() => 4,
             (false, _) => served_many_rows(be),
@@ -237,13 +239,13 @@ impl<T: Wave> Linear<T> {
         Ok(match &self.w {
             // `Q4_K` and `Q6_K` on the batch-invariant tensor-core products at every token count a
             // step takes (each token's row the same bits however many).
-            Weight::Kq4(q) if (m == 1 || m <= many) && paths & 1 != 0 => {
+            Weight::Kq4(q) if decode_tc(be) && (m == 1 || m <= many) && paths & 1 != 0 => {
                 be.try_gemv_kq_tc(dims, (q.raw(), TcKind::Q4), x, y)?
             }
-            Weight::Kq6(q) if (m == 1 || m <= many) && paths & 16 != 0 => {
+            Weight::Kq6(q) if decode_tc(be) && (m == 1 || m <= many) && paths & 16 != 0 => {
                 be.try_gemv_kq_tc(dims, (q.raw(), TcKind::Q6), x, y)?
             }
-            Weight::KqMore(q) if (m == 1 || m <= many) && paths & 64 != 0 => {
+            Weight::KqMore(q) if decode_tc(be) && (m == 1 || m <= many) && paths & 64 != 0 => {
                 be.try_gemv_kq_tc(dims, (q.raw(), more_kind(q.kind())), x, y)?
             }
             // One token (a decode step): the warp-a-row products.
@@ -275,6 +277,11 @@ impl<T: Wave> Linear<T> {
     /// whole and then multiplied (two launches, and the expanded weight written and read back every
     /// decode step); its sums run in another order, so not in exact mode.
     fn base(&self, be: &Backend, m: usize, x: &Buffer<T>, y: &mut Buffer<T>) -> Result<(), Error> {
+        if let (1, Weight::Quant(q), Lowering::SpirV, true, false) =
+            (m, &self.w, be.lowering(), crate::ops::tensor_cores(), products::holding())
+        {
+            return gemv_4bit_on(be, q, self.out_f, self.in_f, x, y);
+        }
         let part = if self.out_f > 2 * self.in_f {
             1
         } else if self.in_f > 2 * self.out_f {
@@ -573,6 +580,7 @@ pub fn lora_qkv_forward<T: Wave>(
 ) -> Result<(), Error> {
     if !decode_grouped(be, m, x, &mut [(&p.q, q, 0), (&p.k, k, 0), (&p.v, v, 0)])?
         && !qkv_grouped(be, p, m, x, [q, k, v])?
+        && !served_qkv_grouped(be, p, m, x, [q, k, v])?
         && !served_qkv_blk3(be, p, m, x, [q, k, v])?
     {
         p.q.forward(be, m, x, q)?;
@@ -626,12 +634,14 @@ pub fn set_served_many(tokens: usize) {
 /// default as many rows as keep a lane's sums (`tokens` x rows) at 32: 4 at 4 and 8 tokens, 2 at
 /// 16. Measured on Qwen3-4B `Q4_K` (16 chats, three interleaved rounds): rows 2 at 16 tokens 156.8
 /// -> 194.5 tok/s aggregate (rows 4 176.3); rows 4 at 4 tokens 117.5 -> 140.5 (rows 2 132.6).
+#[cfg(feature = "cuda")]
 pub(crate) fn kq_many_rows(six: bool, tokens: usize) -> usize {
     let _ = six;
     if tokens >= 16 { 2 } else { 4 }
 }
 
 /// Rows a warp of a batched step's `bf16` head on CUDA. The same bits either way.
+#[cfg(feature = "cuda")]
 pub(crate) fn head_rows() -> usize {
     2
 }
@@ -640,12 +650,33 @@ pub(crate) fn head_rows() -> usize {
 /// of 4 cost prompts of 2 / 3 / 4 tokens 33 / 37 / 41 ms against 26 / 24 / 26: no grouped products,
 /// and every `Q6_K` weight on the row entry.
 fn served_many_rows(be: &Backend) -> usize {
-    let _ = be;
-    64
+    if be.has_tensor_core_prefill() { be.few_tokens() } else { 64 }
+}
+
+/// A served GGUF's decode paths, a bit each: 1 the `Q4_K` product, 2 its grouped launch, 4 its
+/// fused `SwiGLU`, 8 the dense GEMV of an adapterless weight, 16 the `Q6_K` product, 32 the
+/// tensor-core `Q4_K` product of a prefill, 64 the `Q8_0` and `Q5_K` products. With a bit off the
+/// step takes the path below it (the weight expanded, the tiled product): the arm to hold each
+/// against. Whether a served `Q4_K` or `Q6_K` product of a decode step's size (up to 16 tokens)
+/// takes the batch-invariant tensor-core products (`Backend::try_gemv_kq_tc`, grouped:
+/// `Backend::try_gemv_kq_tc_group`): their own bits, the same for a token alone or among 16, where
+/// the GEMVs' fused `SwiGLU` steps aside. Qwen3-4B: 16 chats 2.1x, 4 chats +30 %, one level; G1
+/// 6/6.
+///
+/// CUDA only, where the products are: each caller takes this path INSTEAD of the GEMVs, so on for a
+/// lowering without them it sent every Vulkan decode product to the expanded weight.
+pub(crate) fn decode_tc(be: &Backend) -> bool {
+    matches!(be.lowering(), Lowering::Nvptx | Lowering::Nvvm)
 }
 
 fn served_paths() -> u32 {
     127
+}
+
+/// Whether served `Q4_K` weights are read from their codes at every token count: the one-token
+/// products (1) and the prompt's (32) both on ([`served_paths`]).
+pub(crate) fn served_by_codes() -> bool {
+    served_paths() & 1 != 0 && served_paths() & 32 != 0
 }
 
 /// `kind` as the tensor-core decode products name it.
@@ -691,7 +722,8 @@ fn decode_grouped<T: Wave>(
     let k = parts.first().map_or(0, |p| p.0.in_f);
     // `Q4_K` or `Q6_K` weights without adapters (a served GGUF), all of one kind, up to 16 tokens:
     // the batch-invariant tensor-core products in one launch.
-    if served_paths() & 2 != 0
+    if decode_tc(be)
+        && served_paths() & 2 != 0
         && parts.len() <= 3
         && parts.iter().all(|p| p.0.lora.is_none() && p.2 == 0 && p.0.in_f == k)
     {
@@ -720,6 +752,48 @@ fn decode_grouped<T: Wave>(
             }
             _ => Ok(false),
         };
+    }
+    // `Q4_K` weights without adapters (a served GGUF), one token: one launch for the group.
+    if m == 1
+        && served_paths() & 2 != 0
+        && !decode_tc(be)
+        && parts.len() <= 3
+        && parts.iter().all(|p| matches!(p.0.w, Weight::Kq4(_)) && p.0.lora.is_none() && p.2 == 0 && p.0.in_f == k)
+    {
+        // The groups in an array of their own length (cut 4; a vector a call before).
+        #[cfg(feature = "vulkan")]
+        let array = crate::vulkan::cut(4);
+        #[cfg(not(feature = "vulkan"))]
+        let array = true;
+        if array {
+            return match parts {
+                [p0] => {
+                    let Weight::Kq4(q0) = &p0.0.w else { return Ok(false) };
+                    be.try_gemv_kq4_group(k, x, &mut [(q0, &mut *p0.1, p0.0.out_f)])
+                }
+                [p0, p1] => {
+                    let (Weight::Kq4(q0), Weight::Kq4(q1)) = (&p0.0.w, &p1.0.w) else { return Ok(false) };
+                    be.try_gemv_kq4_group(k, x, &mut [(q0, &mut *p0.1, p0.0.out_f), (q1, &mut *p1.1, p1.0.out_f)])
+                }
+                [p0, p1, p2] => {
+                    let (Weight::Kq4(q0), Weight::Kq4(q1), Weight::Kq4(q2)) = (&p0.0.w, &p1.0.w, &p2.0.w) else {
+                        return Ok(false);
+                    };
+                    be.try_gemv_kq4_group(
+                        k,
+                        x,
+                        &mut [(q0, &mut *p0.1, p0.0.out_f), (q1, &mut *p1.1, p1.0.out_f), (q2, &mut *p2.1, p2.0.out_f)],
+                    )
+                }
+                _ => Ok(false),
+            };
+        }
+        let mut groups = Vec::with_capacity(parts.len());
+        for (lin, y, _) in parts.iter_mut() {
+            let Weight::Kq4(q) = &lin.w else { return Ok(false) };
+            groups.push((q, &mut **y, lin.out_f));
+        }
+        return be.try_gemv_kq4_group(k, x, &mut groups);
     }
     // The groups in an array of their own length (a vector a call before).
     let r = match parts {
@@ -796,7 +870,7 @@ fn decode_swiglu<T: Wave>(be: &Backend, p: &Mlp<T>, m: usize, x: &Buffer<T>) -> 
     }
     // `Q4_K` gate and up without adapters (a served GGUF).
     if let (Weight::Kq4(qg), None, Weight::Kq4(qu), None, true) =
-        (&p.gate.w, &p.gate.lora, &p.up.w, &p.up.lora, false)
+        (&p.gate.w, &p.gate.lora, &p.up.w, &p.up.lora, served_paths() & 4 != 0 && !decode_tc(be))
     {
         let n = p.gate.out_f;
         let mut h = be.scratch::<T>(n)?;
@@ -820,10 +894,10 @@ thread_local! {
     /// Inside [`holding_weights`]: the weights expanded so far, keyed by the weight's address.
     static HELD_WEIGHTS: std::cell::RefCell<Vec<(usize, std::rc::Rc<dyn std::any::Any>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Inside [`sharing_half_input`].
+    static SHARING_HALF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Inside [`sharing_half_input`]: the activations in `f16`, once a product has converted them.
-    #[allow(clippy::type_complexity, reason = "outside the scope, inside it, inside it and converted")]
-    static HALF_INPUT: std::cell::RefCell<Option<Option<std::rc::Rc<Buffer<F16>>>>> =
-        const { std::cell::RefCell::new(None) };
+    static HALF_INPUT: std::cell::RefCell<Option<std::rc::Rc<Buffer<F16>>>> = const { std::cell::RefCell::new(None) };
     static HOLDING_WEIGHTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EXPANDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -859,8 +933,7 @@ pub fn half_failed(be: &Backend) -> Result<bool, Error> {
 
 /// `x`'s `len` values in `f16`, converted once for the two products of [`sharing_half_input`].
 fn half_input<T: Wave>(be: &Backend, len: usize, x: &Buffer<T>) -> Result<std::rc::Rc<Buffer<F16>>, Error> {
-    let shared = HALF_INPUT.with(|h| h.borrow().as_ref().and_then(Clone::clone));
-    if let Some(v) = shared {
+    if let Some(v) = HALF_INPUT.with(|h| h.borrow().clone()) {
         return Ok(v);
     }
     let mut v = be.scratch::<F16>(len)?;
@@ -868,18 +941,17 @@ fn half_input<T: Wave>(be: &Backend, len: usize, x: &Buffer<T>) -> Result<std::r
         return Err(Error::LoweringUnavailable);
     }
     let v = std::rc::Rc::new(v);
-    HALF_INPUT.with(|h| {
-        if let Some(slot) = h.borrow_mut().as_mut() {
-            *slot = Some(v.clone());
-        }
-    });
+    if SHARING_HALF.with(std::cell::Cell::get) {
+        HALF_INPUT.with(|h| *h.borrow_mut() = Some(v.clone()));
+    }
     Ok(v)
 }
 
 /// Run `f`, whose products all read the same activations (an MLP's gate and up).
 fn sharing_half_input<R>(f: impl FnOnce() -> R) -> R {
-    HALF_INPUT.with(|h| *h.borrow_mut() = Some(None));
+    SHARING_HALF.with(|s| s.set(true));
     let r = f();
+    SHARING_HALF.with(|s| s.set(false));
     HALF_INPUT.with(|h| *h.borrow_mut() = None);
     r
 }
@@ -944,7 +1016,51 @@ pub fn lora_qkv_forward_v_at<T: Wave>(
     if decode_grouped(be, 1, x, &mut [(&p.q, q, 0), (&p.k, k, 0), (&p.v, v, at)])? {
         return Ok(true);
     }
-    Ok(false)
+    // Vulkan: the value's product written into its cache row (a launch word, no view), then `q` and
+    // `k` as they ran: the step's copy of its value into the cache gone. The value first, so a
+    // refusal leaves nothing done.
+    let on = true;
+    if !on || be.lowering() != Lowering::SpirV || p.v.lora.is_some() || products::holding() {
+        return Ok(false);
+    }
+    let (paths, one) = (served_paths(), (p.v.out_f, p.v.in_f));
+    let kin = p.q.in_f;
+    // `q` and `k` as one grouped launch where both are plain `Q4_K` of the same `x` (`None`: not).
+    let qk = match (&p.q.w, &p.q.lora, &p.k.w, &p.k.lora) {
+        (Weight::Kq4(wq), None, Weight::Kq4(wk), None) if paths & 2 != 0 && p.k.in_f == kin => Some((wq, wk)),
+        _ => None,
+    };
+    // All three `Q4_K`: one launch, the value at its cache row.
+    if let (Some((wq, wk)), Weight::Kq4(wv), true) = (qk, &p.v.w, p.v.in_f == kin) {
+        let groups = &mut [
+            Some((wq, &mut *q, p.q.out_f, 0)),
+            Some((wk, &mut *k, p.k.out_f, 0)),
+            Some((wv, &mut *v, p.v.out_f, at)),
+        ];
+        if be.try_gemv_kq4_group_at(kin, x, groups)? {
+            return Ok(true);
+        }
+    }
+    let wrote = match &p.v.w {
+        Weight::Kq4(w) if paths & 1 != 0 => be.try_gemv_kq_at(false, one, &w.raw, x, (v, at))?,
+        Weight::Kq6(w) if paths & 16 != 0 => be.try_gemv_kq_at(true, one, &w.raw, x, (v, at))?,
+        _ => false,
+    };
+    if wrote {
+        let grouped = match qk {
+            Some((wq, wk)) => be.try_gemv_kq4_group_at(
+                kin,
+                x,
+                &mut [Some((wq, &mut *q, p.q.out_f, 0)), Some((wk, &mut *k, p.k.out_f, 0))],
+            )?,
+            None => false,
+        };
+        if !grouped {
+            p.q.forward(be, 1, x, q)?;
+            p.k.forward(be, 1, x, k)?;
+        }
+    }
+    Ok(wrote)
 }
 
 /// Fast mode, three 4-bit projections with rank-16 adapters: `q`, `k`, `v` in one 4-bit launch
@@ -1011,6 +1127,11 @@ fn qkv_grouped<T: Wave>(
     Ok(true)
 }
 
+/// How many served q / k / v forwards ran grouped ([`lora_qkv_forward`] on Vulkan): the tests'
+/// witness.
+#[doc(hidden)]
+pub static SERVED_QKV_GROUPED_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A long served prefill's q / k / v on CUDA (no adapters, fast mode, past the codes-fed products'
 /// ceiling, so each would expand its weight and tile it): the three weights expanded as each would
 /// be, then one launch ([`Backend::try_gemm_tc_blk3`]) where three ran -- each output the bits of
@@ -1024,7 +1145,8 @@ fn served_qkv_blk3<T: Wave>(
     out: [&mut Buffer<T>; 3],
 ) -> Result<bool, Error> {
     let layers = [&p.q, &p.k, &p.v];
-    if !crate::ops::tensor_cores()
+    if !matches!(be.lowering(), Lowering::Nvptx | Lowering::Nvvm)
+        || !crate::ops::tensor_cores()
         || products::holding()
         || m <= tiled_ceiling().max(served_many())
         || layers.iter().any(|l| l.lora.is_some() || l.in_f != p.q.in_f || !l.out_f.is_multiple_of(8))
@@ -1060,6 +1182,136 @@ fn served_qkv_blk3<T: Wave>(
             })
         })
     })
+}
+
+/// A served prefill's q / k / v (no adapters, fast mode, Vulkan's tensor-core path): those that are
+/// `Q4_K` (two or three) in one launch ([`Backend::try_gemm_hq4_group`], the activations converted
+/// once), the rest each its own [`Linear::forward`]. Every output is the bits its own product
+/// writes. `false`, having done nothing, where fewer than two qualify.
+fn served_qkv_grouped<T: Wave>(
+    be: &Backend,
+    p: &Qkv<T>,
+    m: usize,
+    x: &Buffer<T>,
+    out: [&mut Buffer<T>; 3],
+) -> Result<bool, Error> {
+    if be.lowering() != Lowering::SpirV
+        || !crate::ops::tensor_cores()
+        || products::holding()
+        || served_paths() & 32 == 0
+        || m <= served_many_rows(be)
+    {
+        return Ok(false);
+    }
+    let layers = [&p.q, &p.k, &p.v];
+    let four = layers.map(|l| match (&l.w, &l.lora) {
+        (Weight::Kq4(w), None) if l.in_f == p.q.in_f => Some(&w.raw),
+        _ => None,
+    });
+    if four.iter().flatten().count() < 2 {
+        return Ok(false);
+    }
+    let [oq, ok, ov] = out;
+    let mut outs = [Some(oq), Some(ok), Some(ov)];
+    let mut groups = Vec::with_capacity(3);
+    for (i, raw) in four.iter().enumerate() {
+        // Only a grouped projection's output is taken: the rest stay for their own products.
+        if let Some(raw) = raw
+            && let Some(c) = outs[i].take()
+        {
+            groups.push((*raw, layers[i].out_f, c));
+        }
+    }
+    if !be.try_gemm_hq4_group((m, p.q.in_f), x, &mut groups)? {
+        return Ok(false);
+    }
+    drop(groups);
+    for (layer, c) in layers.into_iter().zip(outs) {
+        if let Some(c) = c {
+            layer.forward(be, m, x, c)?;
+        }
+    }
+    SERVED_QKV_GROUPED_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(true)
+}
+
+/// Whether a served prefill's gate and up, both `Q4_K`, run as ONE grouped launch
+/// ([`Backend::try_gemm_hq4_group`]: each output its own product's bits) where they ran two. Their
+/// workgroups are dealt to the SMs in waves and each launch's last wave is mostly idle; grouped,
+/// gate's and up's tails share one (Qwen3-4B, 200 tokens: 152 + 152 workgroups on 24 SMs, 7 + 7
+/// waves apart, 13 together). Off: on v10 +7 %; on the current kernel with split-k, the products
+/// alone 13/20 rounds faster, -1.1 to -3.0 % (z 1.34): inside what the clock resolves. Prompts of
+/// up to [`GATE_UP_GROUPED_ROWS`] tokens take it by default ([`SERVED_GATE_UP_GROUPED_SHORT`]).
+#[doc(hidden)]
+pub static SERVED_GATE_UP_GROUPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The most tokens a prompt may have and take the grouped launch by default: the 64-row tile's.
+/// Qwen3-4B at 64 tokens on that tile: 32.04-32.53 -> 31.39 ms, faster than both repeat arms in 4
+/// of 4 rounds.
+const GATE_UP_GROUPED_ROWS: usize = 64;
+
+/// Whether prompts of up to [`GATE_UP_GROUPED_ROWS`] tokens run gate and up grouped.
+#[doc(hidden)]
+pub static SERVED_GATE_UP_GROUPED_SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// How many served prefills ran gate and up as one grouped launch: the tests' witness.
+#[doc(hidden)]
+pub static SERVED_GATE_UP_GROUPED_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn gate_up_grouped(m: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ENV: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {});
+    SERVED_GATE_UP_GROUPED.load(Relaxed) || (m <= GATE_UP_GROUPED_ROWS && SERVED_GATE_UP_GROUPED_SHORT.load(Relaxed))
+}
+
+/// How many served prefills ran gate and up on one `f16` conversion: the tests' witness.
+#[doc(hidden)]
+pub static SERVED_GATE_UP_APART_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A served prefill's gate and up (both `Q4_K` / `Q6_K`, no adapters) on the activations
+/// converted to `f16` once ([`Backend::try_gemm_hq_apart`]), each product its own launch (one
+/// launch over both measured slower): each output the bits of its own [`Linear::forward`].
+/// `false`, having done nothing, where that does not run (as [`served_qkv_grouped`]).
+fn served_gate_up_apart<T: Wave>(
+    be: &Backend,
+    p: &Mlp<T>,
+    m: usize,
+    x: &Buffer<T>,
+    e: &mut Buffer<T>,
+    g: &mut Buffer<T>,
+) -> Result<bool, Error> {
+    fn codes<T: Wave>(l: &Linear<T>) -> Option<(&Buffer<i32>, bool)> {
+        match (&l.w, &l.lora) {
+            (Weight::Kq4(w), None) => Some((&w.raw, false)),
+            (Weight::Kq6(w), None) => Some((&w.raw, true)),
+            _ => None,
+        }
+    }
+    if be.lowering() != Lowering::SpirV
+        || !crate::ops::tensor_cores()
+        || products::holding()
+        || served_paths() & 32 == 0
+        || m <= served_many_rows(be)
+        || p.gate.in_f != p.up.in_f
+    {
+        return Ok(false);
+    }
+    let (Some((rg, sg)), Some((ru, su))) = (codes(&p.gate), codes(&p.up)) else { return Ok(false) };
+    // Both `Q4_K`: one grouped launch where turned on ([`SERVED_GATE_UP_GROUPED`]).
+    if !sg && !su && gate_up_grouped(m) {
+        let mut groups = [(rg, p.gate.out_f, &mut *e), (ru, p.up.out_f, &mut *g)];
+        if be.try_gemm_hq4_group((m, p.gate.in_f), x, &mut groups)? {
+            SERVED_GATE_UP_GROUPED_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(true);
+        }
+    }
+    let mut groups = [(rg, sg, p.gate.out_f, e), (ru, su, p.up.out_f, g)];
+    if !be.try_gemm_hq_apart((m, p.gate.in_f), x, &mut groups)? {
+        return Ok(false);
+    }
+    SERVED_GATE_UP_APART_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(true)
 }
 
 /// The gated MLP.
@@ -1117,6 +1369,7 @@ pub fn lora_mlp_forward<T: Wave>(
     // Each is overwritten whole by its producer (the gate / up GEMM, the activation).
     let (mut e, mut g, mut h) = (be.scratch::<T>(m * inter)?, be.scratch::<T>(m * inter)?, be.scratch::<T>(m * inter)?);
     if !decode_grouped(be, m, x, &mut [(&p.gate, &mut e, 0), (&p.up, &mut g, 0)])?
+        && !served_gate_up_apart(be, p, m, x, &mut e, &mut g)?
     {
         sharing_half_input(|| {
             p.gate.forward(be, m, x, &mut e)?;

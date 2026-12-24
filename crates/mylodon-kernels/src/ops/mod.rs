@@ -268,7 +268,7 @@ impl Attention<'_> {
     /// (length 0); on Vulkan an unused slot binds a 16-byte dummy, which the body would read as
     /// four zero offsets, so there the one sequence is uploaded.
     fn offsets(&self, be: &Backend) -> Result<Option<Buffer<i32>>, Error> {
-        if self.cu_seqlens.is_some() || (self.seqs <= 1) {
+        if self.cu_seqlens.is_some() || (self.seqs <= 1 && be.lowering() != crate::Lowering::SpirV) {
             return Ok(None);
         }
         // `seqs` equal sequences: their offsets `[0, L, 2L, …, tokens]`.
@@ -324,11 +324,17 @@ pub fn attention_forward<T: Wave>(
     let p = &at.p;
     // Offsets of one sequence (`[0, tokens]`, which Vulkan binds where the others bind none): one
     // sequence to the tensor-core attention too.
-    let single = false;
+    let single = be.lowering() == crate::Lowering::SpirV
+        && at.longest == 0
+        && at.seqs == 1
+        && at.cu_seqlens.is_some_and(|c| c.len() == 2);
+    // A window no shorter than the prompt hides nothing (Gemma 3's local layers, 512 or 1,024 keys). Vulkan has no
+    // prompt kernel with a window; CUDA has one, and keeps its bits.
+    let window = if be.lowering() == crate::Lowering::SpirV && p.window >= at.tokens { 0 } else { p.window };
     if tensor_cores()
         && tc_attention()
         && (at.cu_seqlens.is_none() || at.longest > 0 || single)
-        && p.window == 0
+        && window == 0
         && p.softcap == 0.0
         && be.try_attn_tc_fwd(
             at.tokens,

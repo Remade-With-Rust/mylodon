@@ -224,12 +224,23 @@ impl KqMore {
             Self::Q5 => 256,
         }
     }
+
+    /// Device words a block takes (`Q8_0` re-laid).
+    #[cfg(feature = "vulkan")]
+    fn words(self) -> usize {
+        match self {
+            Self::Q8 => 9,
+            Self::Q5 => 44,
+        }
+    }
 }
 
 enum Store<E: Word> {
     Host(Vec<E>),
     #[cfg(feature = "cuda")]
     Cuda(cudarc::driver::CudaSlice<E::Dev>),
+    #[cfg(feature = "vulkan")]
+    Vulkan(wgpu::Buffer),
 }
 
 impl<E: Word> Buffer<E> {
@@ -315,6 +326,10 @@ pub struct RowArgs<'a, T: Word> {
     /// `i32` input `ia`.
     pub ia: Option<&'a Buffer<i32>>,
 }
+
+/// One group of [`Backend::try_gemv_kq4_group_at`]: `(weight, output, rows, at)`, the output
+/// written from element `at`.
+pub type Kq4GroupAt<'a, T> = Option<(&'a crate::kq4::Kq4Buffers, &'a mut Buffer<T>, usize, usize)>;
 
 /// A norm fused after a one-token product ([`Backend::try_gemv_t2_norm`]): the operands of
 /// [`Backend::try_rms_fwd_tc`] for the product's row -- with `add` (`res`, `x_out`) the residual
@@ -489,7 +504,20 @@ pub(crate) mod pool {
         caps: HashMap<usize, usize>,
         /// Bytes of each device's pooled buffers out on loan (taken, not yet given back).
         lent: HashMap<usize, usize>,
+        /// Bytes of each device's buffers freed past its cap since [`evicted`] last said so.
+        evicted: HashMap<usize, usize>,
         next: u64,
+    }
+
+    /// Whether `bytes` or more of `device`'s buffers were freed past its cap since this last said so.
+    #[cfg(feature = "vulkan")]
+    pub(super) fn evicted(device: usize, bytes: usize) -> bool {
+        let mut pool = POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let many = pool.evicted.get(&device).is_some_and(|&b| b >= bytes);
+        if many {
+            pool.evicted.remove(&device);
+        }
+        many
     }
 
     /// Re-size `device`'s cap from its free memory (read at a pool miss): what the pool holds
@@ -633,6 +661,7 @@ pub(crate) mod pool {
             pool.order.remove(i);
             if let Some(freed) = pool.evict(k, seq) {
                 *pool.bytes.entry(device).or_default() -= freed;
+                *pool.evicted.entry(device).or_default() += freed;
             }
         }
         // Drop `order` entries whose buffers were taken, so it stays the size of the pool.
@@ -641,6 +670,10 @@ pub(crate) mod pool {
         }
     }
 }
+
+/// Bytes of evicted scratch that may stay on a Vulkan card, kept by cached bind groups, before those go.
+#[cfg(feature = "vulkan")]
+const EVICTED_MOST: usize = 128 << 20;
 
 /// Count a host copy made to convert words for the device (while profiling).
 #[cfg(feature = "cuda")]
@@ -710,6 +743,9 @@ pub enum Backend {
     /// A CUDA device through one of its two PTX modules.
     #[cfg(feature = "cuda")]
     Cuda(&'static crate::cuda::Device),
+    /// A Vulkan device through the SPIR-V module.
+    #[cfg(feature = "vulkan")]
+    Vulkan(&'static crate::vulkan::Device),
 }
 
 /// A head's weight `[vocab, hidden]` as the greedy screen and the scores read it. Either way the same
@@ -798,6 +834,8 @@ impl Backend {
             Lowering::Nvptx => Ok(Backend::Cuda(crate::cuda::Device::open(0)?)),
             #[cfg(feature = "cuda")]
             Lowering::Nvvm => Ok(Backend::Cuda(crate::cuda::Device::open_nvvm(0)?)),
+            #[cfg(feature = "vulkan")]
+            Lowering::SpirV => Ok(Backend::Vulkan(crate::vulkan::Device::open()?)),
             #[allow(unreachable_patterns)]
             _ => Err(Error::LoweringUnavailable),
         }
@@ -810,6 +848,8 @@ impl Backend {
             Backend::Cpu => Lowering::Cpu,
             #[cfg(feature = "cuda")]
             Backend::Cuda(d) => d.lowering(),
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan(_) => Lowering::SpirV,
         }
     }
 
@@ -889,6 +929,51 @@ impl Backend {
         self.upload(&crate::quant4::words(bytes))
     }
 
+    /// Whether this backend's kernels read `Q4_K` weights in [`crate::kq4::by_lane`]'s order
+    /// ([`crate::vulkan::Device::reads_lane_order`]): only where every product of them runs on tensor
+    /// cores, since the row entries and the expansions read the file's order alone.
+    #[allow(clippy::trivially_copy_pass_by_ref, reason = "`Backend`'s size depends on the compiled lowerings")]
+    #[must_use]
+    pub fn reads_lane_order(&self) -> bool {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan(d) => crate::ops::tensor_cores() && self.has_tensor_core_prefill() && d.reads_lane_order(),
+            _ => false,
+        }
+    }
+
+    /// Whether `raw` is a `Q4_K` weight [`Self::upload_lane_order`] uploaded.
+    #[allow(clippy::trivially_copy_pass_by_ref, reason = "`Backend`'s size depends on the compiled lowerings")]
+    #[allow(clippy::unused_self, unused_variables, reason = "only Vulkan has the order")]
+    #[must_use]
+    pub fn in_lane_order(&self, raw: &Buffer<i32>) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Store::Vulkan(b) = &raw.store {
+            return crate::vulkan::in_lane_order(b);
+        }
+        false
+    }
+
+    /// `bytes` ([`crate::kq4::by_lane`]'s) uploaded and marked as in that order, and with `wide` as holding large
+    /// scales ([`crate::kq4::wide_scales`]); `None` off Vulkan.
+    ///
+    /// # Errors
+    /// [`Error::Device`] on a failed upload.
+    #[allow(clippy::trivially_copy_pass_by_ref, reason = "`Backend`'s size depends on the compiled lowerings")]
+    #[allow(unused_variables, clippy::unnecessary_wraps, reason = "only Vulkan has the order")]
+    pub fn upload_lane_order(&self, bytes: &[u8], wide: bool) -> Result<Option<Buffer<i32>>, Error> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan(d) => Ok(Some(Buffer {
+                len: bytes.len() / 4,
+                store: Store::Vulkan(d.storage_lanes(bytes, wide)),
+                home: None,
+                alias: false,
+            })),
+            _ => Ok(None),
+        }
+    }
+
     /// Overwrite `dst` with `src` (the same length) in place: the new contents of a buffer
     /// that lives on, with no allocation (the optimiser's adapter update, each step).
     ///
@@ -910,6 +995,14 @@ impl Backend {
                 if !src.is_empty() {
                     d.write(s, E::dev_slice(src))?;
                 }
+            }
+            #[cfg(feature = "vulkan")]
+            (Backend::Vulkan(d), Store::Vulkan(b)) => {
+                let mut bytes = Vec::with_capacity(src.len() * E::BYTES);
+                for &w in src {
+                    w.put(&mut bytes);
+                }
+                d.write_storage(b, &bytes);
             }
             #[allow(unreachable_patterns)]
             _ => return Err(Error::LoweringUnavailable),
@@ -937,6 +1030,14 @@ impl Backend {
                 } else {
                     Store::Cuda(d.upload(E::dev_slice(src))?)
                 }
+            }
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan(d) => {
+                let mut bytes = Vec::with_capacity(src.len() * E::BYTES);
+                for &w in src {
+                    w.put(&mut bytes);
+                }
+                Store::Vulkan(d.storage(&bytes))
             }
         };
         Ok(Buffer { len: src.len(), store, home: None, alias: false })
@@ -978,6 +1079,8 @@ impl Backend {
             }
             #[cfg(feature = "cuda")]
             Backend::Cuda(d) => Store::Cuda(d.zeros::<E::Dev>(n.max(1))?),
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan(d) => Store::Vulkan(d.storage_zeros(n * E::BYTES)?),
         };
         Ok(Buffer { len: n, store, home: None, alias: false })
     }
@@ -1012,14 +1115,28 @@ impl Backend {
             if let Some(free) = self.free_bytes() {
                 pool::set_room(device, free);
             }
+            // On Vulkan a cached bind group keeps an evicted buffer alive: a dropped KV cache of 2.4 GB stayed on the
+            // card beside the next one.
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan(dev) = self
+                && pool::evicted(device, EVICTED_MOST)
+            {
+                dev.free_dropped(false)?;
+            }
             match self.fresh(class) {
                 Ok(b) => b,
-                // Out of memory with buffers pooled: free them and try once more.
-                Err(_) if pool::held(device) > 0 => {
+                // Out of memory with buffers pooled, or (Vulkan) dropped and still on the card: free them, try once more.
+                Err(e) => {
+                    if pool::held(device) == 0 && self.lowering() != Lowering::SpirV {
+                        return Err(e);
+                    }
                     pool::release(device);
+                    #[cfg(feature = "vulkan")]
+                    if let Backend::Vulkan(dev) = self {
+                        dev.free_dropped(true)?;
+                    }
                     self.fresh(class)?
                 }
-                Err(e) => return Err(e),
             }
         };
         b.len = n;
@@ -1141,6 +1258,12 @@ impl Backend {
     /// from an empty pool. Buffers still alive return to the pool when dropped, as usual.
     pub fn release_scratch(&self) {
         pool::release(self.pool_key());
+        // Cached bind groups and work not finished keep the buffers alive: with them the memory really goes.
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(dev) = self {
+            // A lost device is reported by the next launch or wait.
+            let _ = dev.free_dropped(true);
+        }
         // And the driver's own pool, which keeps what the scratch pool just freed (CUDA).
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
@@ -1182,6 +1305,8 @@ impl Backend {
             Backend::Cpu => 0,
             #[cfg(feature = "cuda")]
             Backend::Cuda(d) => std::ptr::from_ref::<crate::cuda::Device>(d) as usize,
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan(d) => std::ptr::from_ref::<crate::vulkan::Device>(d) as usize,
         }
     }
 
@@ -1221,6 +1346,11 @@ impl Backend {
                 let Backend::Cuda(d) = self else { return Err(Error::LoweringUnavailable) };
                 d.download_into(&s.slice(0..out.len()), out)?;
             }
+            #[cfg(feature = "vulkan")]
+            Store::Vulkan(_) => {
+                let words = self.download_inner(b)?;
+                out.copy_from_slice(&words[..out.len()]);
+            }
         }
         if let Some(t0) = t0 {
             crate::profile::plumb(crate::profile::Plumb::Download, out.len() * 4, t0.elapsed());
@@ -1243,6 +1373,17 @@ impl Backend {
                 // The buffer's own words: a pooled one's storage may run past them.
                 let words = d.download_view(&s.slice(0..b.len))?;
                 Ok(words.into_iter().map(E::host).collect())
+            }
+            #[cfg(feature = "vulkan")]
+            Store::Vulkan(buf) => {
+                let Backend::Vulkan(d) = self else { return Err(Error::LoweringUnavailable) };
+                let bytes = d.read(buf, b.len * E::BYTES)?;
+                #[expect(
+                    clippy::chunks_exact_to_as_chunks,
+                    reason = "`E::BYTES` is a generic associated const; `as_chunks` needs a literal"
+                )]
+                let words = bytes.chunks_exact(E::BYTES).map(E::get).collect();
+                Ok(words)
             }
         }
     }
@@ -1324,6 +1465,11 @@ impl Backend {
                 let Backend::Cuda(d) = self else { return Err(Error::LoweringUnavailable) };
                 d.copy(&a.slice(src_at..src_at + n), &mut b.slice_mut(dst_at..dst_at + n))
             }
+            #[cfg(feature = "vulkan")]
+            (Store::Vulkan(a), Store::Vulkan(b)) => {
+                let Backend::Vulkan(d) = self else { return Err(Error::LoweringUnavailable) };
+                d.copy(E::BYTES, a, src_at * E::BYTES, b, dst_at * E::BYTES, n * E::BYTES)
+            }
             #[allow(unreachable_patterns)]
             _ => Err(Error::LoweringUnavailable),
         };
@@ -1342,6 +1488,8 @@ impl Backend {
             Backend::Cpu => Ok(()),
             #[cfg(feature = "cuda")]
             Backend::Cuda(d) => d.sync(),
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan(d) => d.wait(),
         }
     }
 
@@ -1438,6 +1586,22 @@ impl Backend {
                 launch_tc(dev, func, grid, sa, sb, sc, mu, nu, ku, alpha, acc)?;
             }
             return Ok(true);
+        }
+        // Vulkan: the cooperative-matrix GEMM (`wgsl/gemm_coop.wgsl`) where the adapter has one.
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(dev) = self {
+            if <T as Element>::NAME != "bf16" || !dev.has_coop() {
+                return Ok(false);
+            }
+            if a.len() < m * k || b.len() < n * k || c.len() < m * n {
+                return Err(Error::ShapeMismatch);
+            }
+            let (Store::Vulkan(sa), Store::Vulkan(sb), Store::Vulkan(sc)) = (&a.store, &b.store, &c.store) else {
+                return Ok(false);
+            };
+            return coop_timed(dev, crate::profile::GEMM_TC, (m, n, k), &mut || {
+                dev.gemm_coop(m, n, k, alpha, accumulate, sa, (sb, crate::vulkan::CoopB::Bf16), sc)
+            });
         }
         Ok(false)
     }
@@ -1782,6 +1946,24 @@ impl Backend {
         None
     }
 
+    /// Free and total device memory in bytes, on CUDA and on Vulkan, for a caller deciding what to
+    /// load or admit. The engine's own choices read [`Backend::free_bytes`], which stays silent on
+    /// Vulkan: there it would change how a long prompt is cut and where a reply's cache is refused.
+    /// `None` where the driver does not say.
+    #[must_use]
+    pub fn card_memory(&self) -> Option<(usize, usize)> {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            return dev.mem_info();
+        }
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(dev) = self {
+            let m = dev.memory()?;
+            return Some((usize::try_from(m.free?).ok()?, usize::try_from(m.total).ok()?));
+        }
+        None
+    }
+
     /// [`Backend::try_gemm_tc`] generic over the operands' layouts (`layout`): `c = r(alpha ·
     /// op(a) · op(b) [+ c])`, `K` split across blocks and summed in one launch when the output is
     /// too few tiles to fill the GPU. `Ok(false)`, having done nothing, when this backend cannot
@@ -1938,6 +2120,38 @@ impl Backend {
             }
             return Ok(true);
         }
+        // Vulkan: a prompt's causal attention, one sequence of at most `ATTN_PART_KEYS` tokens, on
+        // the WGSL decode attention from position 0 (`Device::attn_prefill`, `lse` written too).
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(dev) = self
+            && <T as Element>::NAME == "bf16"
+            && seqs == 1
+            && varlen.is_none()
+            && causal
+        {
+            if q.len() < tokens * heads * d
+                || k.len() < tokens * kv_heads * d
+                || v.len() < tokens * kv_heads * d
+                || out.len() < tokens * heads * d
+                || lse.len() < tokens * heads
+            {
+                return Err(Error::ShapeMismatch);
+            }
+            let (Store::Vulkan(sq), Store::Vulkan(sk), Store::Vulkan(sv), Store::Vulkan(so), Store::Vulkan(sl)) =
+                (&q.store, &k.store, &v.store, &out.store, &lse.store)
+            else {
+                return Err(Error::LoweringUnavailable);
+            };
+            // The tiled path's scores (`Device::attn_scores_len`; none where it will not run).
+            let len = dev.attn_scores_len((tokens, heads, kv_heads, d));
+            let scores = if len > 0 { Some(self.scratch::<f32>(len)?) } else { None };
+            let ss = match scores.as_ref().map(|b| &b.store) {
+                Some(Store::Vulkan(s)) => Some(s),
+                _ => None,
+            };
+            let mut run = || dev.attn_prefill((tokens, heads, kv_heads, d), scale, (sq, sk, sv), so, sl, ss);
+            return coop_timed(dev, mylodon_core::kernel::row::ATTN_FWD, (tokens, heads, d), &mut run);
+        }
         Ok(false)
     }
 
@@ -2061,6 +2275,30 @@ impl Backend {
                 run()?;
             }
             return Ok(true);
+        }
+        // Vulkan: the one-pass prompt attention with its queries at `past ..` (`Device::attn_flash_ext`).
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(dev) = self
+            && <T as Element>::NAME == "bf16"
+            && tokens > 0
+        {
+            let keys = past + tokens;
+            if q.len() < tokens * heads * d
+                || k.len() < keys * kv_heads * d
+                || v.len() < keys * kv_heads * d
+                || out.len() < tokens * heads * d
+                || lse.len() < tokens * heads
+            {
+                return Err(Error::ShapeMismatch);
+            }
+            let (Store::Vulkan(sq), Store::Vulkan(sk), Store::Vulkan(sv), Store::Vulkan(so), Store::Vulkan(sl)) =
+                (&q.store, &k.store, &v.store, &out.store, &lse.store)
+            else {
+                return Err(Error::LoweringUnavailable);
+            };
+            let mut run =
+                || dev.attn_flash_ext((tokens, past), (heads, kv_heads, d), scale, (sq, sk, sv), (so, sl));
+            return coop_timed(dev, mylodon_core::kernel::row::ATTN_FWD, (tokens, heads, d), &mut run);
         }
         Ok(false)
     }
@@ -2516,6 +2754,52 @@ impl Backend {
         Ok(false)
     }
 
+    /// Whether [`Self::try_embed_kq4`] runs here (CUDA with the entry).
+    #[must_use]
+    pub fn embeds_from_kq4(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            return dev.tc_embed_kq4().is_some();
+        }
+        false
+    }
+
+    /// [`Self::try_embed`] from a table held as its `Q4_K` blocks: the rows its `bf16` expansion
+    /// holds, bit for bit. `Ok(false)`, having done nothing, off CUDA, without the entry, not
+    /// `bf16`, or for a width not a multiple of 256.
+    ///
+    /// # Errors
+    /// [`Error::ShapeMismatch`] if `out` is short, [`Error::Device`] if the launch is refused.
+    #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
+    pub fn try_embed_kq4<T: Word + Element>(
+        &self,
+        hidden: usize,
+        ids: &Buffer<i32>,
+        raw: &Buffer<i32>,
+        out: &mut Buffer<T>,
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            let Some(func) = dev.tc_embed_kq4() else { return Ok(false) };
+            if <T as Element>::NAME != "bf16" || hidden == 0 || !hidden.is_multiple_of(256) || ids.is_empty() {
+                return Ok(false);
+            }
+            if out.len() < ids.len() * hidden {
+                return Err(Error::ShapeMismatch);
+            }
+            let (Store::Cuda(si), Store::Cuda(st), Store::Cuda(so)) = (&ids.store, &raw.store, &mut out.store) else {
+                return Err(Error::LoweringUnavailable);
+            };
+            // A `Q4_K` block is 36 words.
+            let (rows, h) = (u(raw.len() / 36 / (hidden / 256))?, u(hidden)?);
+            let mut l = crate::cuda::Launch::new(dev.stream(), func);
+            l.arg(si).arg(st).arg(so).arg(&rows).arg(&h);
+            go_xy(l, (u((hidden / 8).div_ceil(256))?, u(ids.len())?), 256)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// The first largest of `x`'s `bf16` values on the device, as `elementwise::argmax`:
     /// `Ok(None)`, having done nothing, unless CUDA with the entry and `bf16`.
     ///
@@ -2599,6 +2883,20 @@ impl Backend {
             }
             return Ok(true);
         }
+        // Vulkan: `wgsl/argmax.wgsl`, the index alone read back where the whole row was.
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", Store::Vulkan(sx)) = (self, <T as Element>::NAME, &x.store) {
+            if x.is_empty() || x.len() > i32::MAX as usize {
+                return Ok(false);
+            }
+            if kept.as_ref().is_none_or(|k| k.len() != 1) {
+                *kept = Some(self.scratch::<i32>(1)?);
+            }
+            let out = kept.as_ref().ok_or(Error::Format)?;
+            let Store::Vulkan(so) = &out.store else { return Err(Error::LoweringUnavailable) };
+            let mut run = || dev.argmax(x.len(), sx, so);
+            return coop_timed(dev, mylodon_core::kernel::row::ARGMAX, (1, x.len(), 1), &mut run);
+        }
         Ok(false)
     }
 
@@ -2613,6 +2911,19 @@ impl Backend {
         #[cfg(feature = "cuda")]
         if matches!(self, Backend::Cuda(_)) {
             return self.cuda_argmax_f32(x, kept);
+        }
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), Store::Vulkan(sx)) = (self, &x.store) {
+            if x.is_empty() || x.len() > i32::MAX as usize {
+                return Ok(false);
+            }
+            if kept.as_ref().is_none_or(|k| k.len() != 1) {
+                *kept = Some(self.scratch::<i32>(1)?);
+            }
+            let out = kept.as_ref().ok_or(Error::Format)?;
+            let Store::Vulkan(so) = &out.store else { return Err(Error::LoweringUnavailable) };
+            let mut run = || dev.argmax_f32(x.len(), sx, so);
+            return coop_timed(dev, mylodon_core::kernel::row::ARGMAX, (1, x.len(), 1), &mut run);
         }
         Ok(false)
     }
@@ -3340,9 +3651,44 @@ impl Backend {
             }
             return Ok(true);
         }
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", true, Store::Vulkan(codes), Store::Vulkan(sx), Store::Vulkan(sy)) =
+            (self, <T as Element>::NAME, crate::ops::tensor_cores(), &raw.store, &x.store, &y.store)
+        {
+            if x.len() < m * k || y.len() < m * n || raw.len() < n * k / 256 * if six { 56 } else { 36 } {
+                return Err(Error::ShapeMismatch);
+            }
+            let mut run = || dev.gemv_kq_few(six, (m, n, k), codes, (sx, sy));
+            if coop_timed(dev, crate::profile::GEMV_Q4_TC, (m, n, k), &mut run)? {
+                return Ok(true);
+            }
+        }
         // The row entry (the CPU, Vulkan): groups of `kquant::GROUP` tokens a launch, each code
         // word decoded once for its group, each token's sum the one-token product's bits.
-        Ok(false)
+        if matches!(self.lowering(), Lowering::Nvptx | Lowering::Nvvm) {
+            return Ok(false);
+        }
+        let (values, words) = if six {
+            (mylodon_core::kernel::kquant::VALUES, mylodon_core::kernel::kquant::KQ6_WORDS)
+        } else {
+            (mylodon_core::kernel::kquant::VALUES, mylodon_core::kernel::kquant::KQ4_WORDS)
+        };
+        if m == 0 || n == 0 || k == 0 || !k.is_multiple_of(values) {
+            return Ok(false);
+        }
+        if x.len() < m * k || y.len() < m * n || raw.len() < n * k / values * words {
+            return Err(Error::ShapeMismatch);
+        }
+        let op =
+            if six { mylodon_core::kernel::row::GEMV_KQ6_M } else { mylodon_core::kernel::row::GEMV_KQ4_M };
+        let groups = m.div_ceil(mylodon_core::kernel::kquant::GROUP);
+        let args = RowArgs { a: Some(x), ia: Some(raw), d: Some(y), ..RowArgs::default() };
+        self.launch(
+            n * groups,
+            RowOp { p0: u32::try_from(m).map_err(|_| Error::Geometry)?, ..RowOp::new(op, n, k) },
+            args,
+        )?;
+        Ok(true)
     }
 
     /// [`Backend::try_gemm_tc_kq`] for a served `Q5_K` or `Q8_0` `[n, k]` (`raw` as
@@ -3457,7 +3803,225 @@ impl Backend {
             }
             return Ok(true);
         }
+        // Vulkan, by default: the weight expanded to `f16` (`dq_kq*_h`: the `bf16`-rounded values,
+        // exact in `f16`), the activations converted to `f16` with their rows padded to 256
+        // (`to_h`), then the `f16` tensor-core GEMM loading both straight from storage (`gemm_h`:
+        // every weight crosses DRAM once for m <= 256). Opt-in instead: `gemm_coop`'s loader
+        // decoding the blocks itself, which re-decodes each weight per 64-row block, with each lane
+        // redoing its row's scales (Qwen3-4B's 200-token prefill: 2.8-3.6 s against 1.7 s for
+        // expand-then-`gemm_coop`).
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(dev) = self {
+            let half = dev.has_gemm_h()
+                && n.is_multiple_of(64);
+            if !half {
+                return Ok(false);
+            }
+            if <T as Element>::NAME != "bf16"
+                || !dev.has_coop()
+                || m == 0
+                || n == 0
+                || !n.is_multiple_of(2)
+                || k == 0
+                || !k.is_multiple_of(256)
+                || raw.len() != n * k / 256 * if six { 56 } else { 36 }
+            {
+                return Ok(false);
+            }
+            if a.len() < m * k || c.len() < m * n {
+                return Err(Error::ShapeMismatch);
+            }
+            let (Store::Vulkan(sa), Store::Vulkan(sw), Store::Vulkan(sc)) = (&a.store, &raw.store, &c.store) else {
+                return Ok(false);
+            };
+            // A few tokens ([`crate::vulkan::few_route`]): the product that reads each weight once.
+            let few = &mut || dev.gemv_kq_few(six, (m, n, k), sw, (sa, sc));
+            if crate::vulkan::few_route(six, m, n) && coop_timed(dev, crate::profile::GEMV_Q4_TC, (m, n, k), few)? {
+                return Ok(true);
+            }
+            let mp = m.div_ceil(256) * 256;
+            // Decoded inside the GEMM (`gemm_hq4` / `gemm_hq6`, the same bits), no `f16` copy of it.
+            if dev.has_gemm_hq(six) {
+                let xh = self.scratch::<mylodon_core::F16>(mp * crate::vulkan::Device::half_stride(k))?;
+                let Store::Vulkan(sxh) = &xh.store else { return Ok(false) };
+                let layout = crate::vulkan::Device::half_layout(m, k, n);
+                dev.note_fed(k, n);
+                return coop_timed(dev, crate::profile::GEMV_Q4_TC, (m, n, k), &mut || {
+                    let Some(ah) = dev.half_rows((m, mp, k), sa, sxh, layout)? else { return Ok(false) };
+                    dev.gemm_hq(six, (m, n, k), (&ah, layout), sw, sc)
+                });
+            }
+            // Both written whole (the expansion every weight, `to_h` every padded word), so pooled
+            // scratch is safe to hand them.
+            let wh = self.scratch::<mylodon_core::F16>(n * k)?;
+            let xh = self.scratch::<mylodon_core::F16>(mp * crate::vulkan::Device::half_stride(k))?;
+            let (Store::Vulkan(swh), Store::Vulkan(sxh)) = (&wh.store, &xh.store) else {
+                return Ok(false);
+            };
+            return coop_timed(dev, crate::profile::GEMV_Q4_TC, (m, n, k), &mut || {
+                if !dev.dq_kq_as(six, true, n * k / 256, sw, swh)? {
+                    return Ok(false);
+                }
+                let Some(ah) = dev.half_rows((m, mp, k), sa, sxh, crate::vulkan::HalfLayout::Rows)? else {
+                    return Ok(false);
+                };
+                dev.gemm_h((m, n, k), &ah, swh, sc)
+            });
+        }
         Ok(false)
+    }
+
+    /// [`Backend::try_gemm_tc_kq`] for up to three served `Q4_K` weights of one `a` (a layer's
+    /// q / k / v) in one launch: `a` converted to `f16` once and the products in one
+    /// `gemm_hq4_g` (Vulkan), each output the bits of its own [`Backend::try_gemm_tc_kq`].
+    /// `groups` are `(codes, n, c)`. `Ok(false)`, having done nothing, off Vulkan, without the
+    /// entry, or outside its shapes (`bf16`, every `n % 64 == 0`, `k % 256 == 0`, 2-3 groups).
+    ///
+    /// # Errors
+    /// [`Error::ShapeMismatch`] if a buffer is too short, [`Error::Device`] if the launch is
+    /// refused.
+    #[allow(unused_variables, reason = "only Vulkan has the grouped launch")]
+    pub fn try_gemm_hq4_group<T: Word + Element>(
+        &self,
+        (m, k): (usize, usize),
+        a: &Buffer<T>,
+        groups: &mut [(&Buffer<i32>, usize, &mut Buffer<T>)],
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(dev) = self {
+            if !dev.has_gemm_hq4_group()
+                || <T as Element>::NAME != "bf16"
+                || m == 0
+                || k == 0
+                || !k.is_multiple_of(256)
+                || !(2..=3).contains(&groups.len())
+                || groups.iter().any(|(raw, n, _)| *n == 0 || !n.is_multiple_of(64) || raw.len() != n * k / 256 * 36)
+            {
+                return Ok(false);
+            }
+            if a.len() < m * k || groups.iter().any(|(_, n, c)| c.len() < m * n) {
+                return Err(Error::ShapeMismatch);
+            }
+            let Store::Vulkan(sa) = &a.store else { return Ok(false) };
+            let mut parts = Vec::with_capacity(3);
+            for (raw, n, c) in groups.iter() {
+                let (Store::Vulkan(sw), Store::Vulkan(sc)) = (&raw.store, &c.store) else { return Ok(false) };
+                parts.push((*n, sw, sc));
+            }
+            // A few tokens ([`crate::vulkan::few_route`]): a few-token product each, `x`'s copy made once.
+            if parts.iter().all(|(n, _, _)| crate::vulkan::few_route(false, m, *n)) {
+                let mut all = true;
+                for (n, sw, sc) in &parts {
+                    all &= dev.gemv_kq_few(false, (m, *n, k), sw, (sa, sc))?;
+                }
+                if all {
+                    return Ok(true);
+                }
+            }
+            let cols = parts.iter().map(|(n, _, _)| n).sum();
+            let mp = m.div_ceil(256) * 256;
+            let xh = self.scratch::<mylodon_core::F16>(mp * crate::vulkan::Device::half_stride(k))?;
+            let Store::Vulkan(sxh) = &xh.store else { return Ok(false) };
+            let layout = crate::vulkan::Device::half_layout(m, k, cols);
+            return coop_timed(dev, crate::profile::GEMV_Q4_TC, (m, cols, k), &mut || {
+                let Some(ah) = dev.half_rows((m, mp, k), sa, sxh, layout)? else { return Ok(false) };
+                dev.gemm_hq4_group((m, k), (&ah, layout), &parts)
+            });
+        }
+        Ok(false)
+    }
+
+    /// [`Backend::try_gemm_tc_kq`] for two or three served `Q4_K` / `Q6_K` weights of one `a`
+    /// (a layer's gate and up), each its own launch, with `a` converted to `f16` once: each
+    /// output the bits of its own [`Backend::try_gemm_tc_kq`] (the same `to_h`, then
+    /// `gemm_hq4` / `gemm_hq6`). `groups` are `(codes, six, n, c)`. `Ok(false)`, having done
+    /// nothing, off Vulkan, without the entries, or outside their shapes (`bf16`, every
+    /// `n % 64 == 0`, `k % 256 == 0`).
+    ///
+    /// # Errors
+    /// [`Error::ShapeMismatch`] if a buffer is too short, [`Error::Device`] if a launch is
+    /// refused.
+    #[allow(unused_variables, reason = "only Vulkan converts the activations apart")]
+    pub fn try_gemm_hq_apart<T: Word + Element>(
+        &self,
+        (m, k): (usize, usize),
+        a: &Buffer<T>,
+        groups: &mut [(&Buffer<i32>, bool, usize, &mut Buffer<T>)],
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(dev) = self {
+            if !dev.has_gemm_h()
+                || !dev.has_coop()
+                || <T as Element>::NAME != "bf16"
+                || m == 0
+                || k == 0
+                || !k.is_multiple_of(256)
+                || !(2..=3).contains(&groups.len())
+                || groups.iter().any(|(raw, six, n, _)| {
+                    !dev.has_gemm_hq(*six)
+                        || *n == 0
+                        || !n.is_multiple_of(64)
+                        || raw.len() != n * k / 256 * if *six { 56 } else { 36 }
+                })
+            {
+                return Ok(false);
+            }
+            if a.len() < m * k || groups.iter().any(|(_, _, n, c)| c.len() < m * n) {
+                return Err(Error::ShapeMismatch);
+            }
+            let Store::Vulkan(sa) = &a.store else { return Ok(false) };
+            // A few tokens ([`crate::vulkan::few_route`]): a few-token product each.
+            if groups.iter().all(|(_, six, n, _)| crate::vulkan::few_route(*six, m, *n)) {
+                let mut all = true;
+                for (raw, six, n, c) in groups.iter() {
+                    let (Store::Vulkan(sw), Store::Vulkan(sc)) = (&raw.store, &c.store) else { return Ok(false) };
+                    all &= dev.gemv_kq_few(*six, (m, *n, k), sw, (sa, sc))?;
+                }
+                if all {
+                    return Ok(true);
+                }
+            }
+            let mp = m.div_ceil(256) * 256;
+            let xh = self.scratch::<mylodon_core::F16>(mp * crate::vulkan::Device::half_stride(k))?;
+            let Store::Vulkan(sxh) = &xh.store else { return Ok(false) };
+            // The producer's `f16` twin where it wrote one ([`crate::vulkan::TWIN_ON`]), else `to_h`.
+            let narrowest = groups.iter().map(|(_, _, n, _)| *n).min().unwrap_or(0);
+            let layout = crate::vulkan::Device::half_layout(m, k, narrowest);
+            let mut ah = None;
+            let half = &mut || {
+                ah = dev.half_rows((m, mp, k), sa, sxh, layout)?;
+                Ok(ah.is_some())
+            };
+            if !coop_timed(dev, crate::profile::GEMV_Q4_TC, (m, 0, k), half)? {
+                return Ok(false);
+            }
+            let Some(ah) = ah else { return Ok(false) };
+            for (raw, six, n, c) in groups.iter_mut() {
+                let (Store::Vulkan(sw), Store::Vulkan(sc)) = (&raw.store, &c.store) else {
+                    return Err(Error::LoweringUnavailable);
+                };
+                let (six, n) = (*six, *n);
+                if !coop_timed(dev, crate::profile::GEMV_Q4_TC, (m, n, k), &mut || {
+                    dev.gemm_hq(six, (m, n, k), (&ah, layout), sw, sc)
+                })? {
+                    return Err(Error::LoweringUnavailable);
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The most tokens [`Self::try_gemv_kq_many`] takes ahead of the tensor-core tiles off CUDA
+    /// ([`crate::vulkan::FEW_TOKENS`]); 1 elsewhere.
+    #[must_use]
+    #[allow(clippy::unused_self, clippy::trivially_copy_pass_by_ref, reason = "one body for every compiled lowering")]
+    pub fn few_tokens(&self) -> usize {
+        #[cfg(feature = "vulkan")]
+        if matches!(self, Backend::Vulkan(_)) && crate::ops::tensor_cores() {
+            return crate::vulkan::FEW_TOKENS.load(std::sync::atomic::Ordering::Relaxed).clamp(1, 8) as usize;
+        }
+        1
     }
 
     #[must_use]
@@ -3467,6 +4031,10 @@ impl Backend {
         reason = "one body for every compiled lowering; without Vulkan it is `false`"
     )]
     pub fn has_tensor_core_prefill(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(dev) = self {
+            return dev.has_gemm_h();
+        }
         false
     }
 
@@ -3502,6 +4070,136 @@ impl Backend {
                 go(l, (n / 16).div_ceil(256), 256)
             })?;
             return Ok(true);
+        }
+        self.kq_dq_rows(mylodon_core::kernel::row::DQ_KQ6, &q.raw, q.numel(), out)
+    }
+
+    /// A K-quant expansion on the row entry.
+    #[allow(clippy::trivially_copy_pass_by_ref, reason = "`Backend`'s size depends on the compiled lowerings")]
+    fn kq_dq_rows<T: Word + Element>(
+        &self,
+        op: u32,
+        raw: &Buffer<i32>,
+        numel: usize,
+        out: &mut Buffer<T>,
+    ) -> Result<bool, Error> {
+        if matches!(self.lowering(), Lowering::Nvptx | Lowering::Nvvm) {
+            return Ok(false);
+        }
+        if out.len() < numel {
+            return Err(Error::ShapeMismatch);
+        }
+        // Vulkan, `bf16`: the WGSL expansion (a workgroup a block, whole words), the row body's
+        // values bit for bit.
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", Store::Vulkan(codes), Store::Vulkan(dst)) =
+            (self, <T as Element>::NAME, &raw.store, &out.store)
+            && dev.has_dq()
+            && numel.is_multiple_of(mylodon_core::kernel::kquant::VALUES)
+        {
+            let six = op == mylodon_core::kernel::row::DQ_KQ6;
+            let blocks = numel / mylodon_core::kernel::kquant::VALUES;
+            let run = || dev.dq_kq(six, blocks, codes, dst);
+            let done = if crate::profile::enabled() {
+                dev.wait()?;
+                let t0 = std::time::Instant::now();
+                let r = run()?;
+                dev.wait()?;
+                crate::profile::record(op, t0.elapsed());
+                crate::profile::record_shape(op, numel, 0, 0, t0.elapsed());
+                r
+            } else {
+                run()?
+            };
+            if done {
+                return Ok(true);
+            }
+        }
+        let tile = mylodon_core::kernel::quant4::TILE;
+        let args = RowArgs { ia: Some(raw), d: Some(out), ..RowArgs::default() };
+        self.launch(numel.div_ceil(tile), RowOp::new(op, numel, 0), args)?;
+        Ok(true)
+    }
+
+    /// A K-quant one-token product on the row entry (`GEMV_KQ4` / `GEMV_KQ6`: the CPU and
+    /// Vulkan), `k` whole blocks a row.
+    #[allow(clippy::trivially_copy_pass_by_ref, reason = "`Backend`'s size depends on the compiled lowerings")]
+    fn kq_gemv_rows<T: Word + Element>(
+        &self,
+        op: u32,
+        (n, k): (usize, usize),
+        (raw, numel): (&Buffer<i32>, usize),
+        x: &Buffer<T>,
+        y: &mut Buffer<T>,
+    ) -> Result<bool, Error> {
+        let values = mylodon_core::kernel::kquant::VALUES;
+        if matches!(self.lowering(), Lowering::Nvptx | Lowering::Nvvm)
+            || n == 0
+            || k == 0
+            || !k.is_multiple_of(values)
+            || numel != n * k
+        {
+            return Ok(false);
+        }
+        if x.len() < k || y.len() < n {
+            return Err(Error::ShapeMismatch);
+        }
+        // Vulkan, `bf16`, fast mode: the WGSL product (a block across a subgroup, whole code
+        // words a lane). Its sums run in another order than the row body's, so exact mode keeps
+        // the row body (the CPU's bits).
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", true, Store::Vulkan(codes), Store::Vulkan(sx), Store::Vulkan(sy)) =
+            (self, <T as Element>::NAME, crate::ops::tensor_cores(), &raw.store, &x.store, &y.store)
+        {
+            let six = op == mylodon_core::kernel::row::GEMV_KQ6;
+            let run = || dev.gemv_kq(six, (n, k), codes, sx, (sy, 0));
+            let done = if crate::profile::enabled() {
+                dev.wait()?;
+                let t0 = std::time::Instant::now();
+                let r = run()?;
+                dev.wait()?;
+                crate::profile::record(op, t0.elapsed());
+                r
+            } else {
+                run()?
+            };
+            if done {
+                return Ok(true);
+            }
+        }
+        let args = RowArgs { a: Some(x), ia: Some(raw), d: Some(y), ..RowArgs::default() };
+        self.launch(n, RowOp::new(op, n, k), args)?;
+        Ok(true)
+    }
+
+    /// Vulkan, fast mode: one token's product with a served tensor's codes (`raw`: `Q4_K`, or
+    /// re-laid `Q6_K` when `six`), `y` written from element `at` (a decode step's value into its
+    /// cache row, where it was written to a buffer of its own and copied in). `Ok(false)`, having
+    /// done nothing, elsewhere or where the WGSL product does not take the shape.
+    ///
+    /// # Errors
+    /// [`Error::ShapeMismatch`] if a buffer is too short, [`Error::Device`] if the launch is
+    /// refused.
+    #[allow(unused_variables, reason = "builds without Vulkan have no such product")]
+    pub fn try_gemv_kq_at<T: Word + Element>(
+        &self,
+        six: bool,
+        (n, k): (usize, usize),
+        raw: &Buffer<i32>,
+        x: &Buffer<T>,
+        (y, at): (&mut Buffer<T>, usize),
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", true, Store::Vulkan(codes), Store::Vulkan(sx), Store::Vulkan(sy)) =
+            (self, <T as Element>::NAME, crate::ops::tensor_cores(), &raw.store, &x.store, &y.store)
+        {
+            if x.len() < k || at.checked_add(n).is_none_or(|end| end > y.len()) {
+                return Err(Error::ShapeMismatch);
+            }
+            let op =
+                if six { mylodon_core::kernel::row::GEMV_KQ6 } else { mylodon_core::kernel::row::GEMV_KQ4 };
+            let mut run = || dev.gemv_kq(six, (n, k), codes, sx, (sy, at));
+            return coop_timed(dev, op, (1, n, k), &mut run);
         }
         Ok(false)
     }
@@ -3540,7 +4238,7 @@ impl Backend {
             })?;
             return Ok(true);
         }
-        Ok(false)
+        self.kq_gemv_rows(mylodon_core::kernel::row::GEMV_KQ6, (n, k), (&q.raw, q.numel()), x, y)
     }
 
     /// [`Self::try_gemv_kq6`] with `y` the `f32` sums it rounds: a served head's scores, one token.
@@ -3561,6 +4259,19 @@ impl Backend {
         #[cfg(feature = "cuda")]
         if matches!(self, Backend::Cuda(_)) {
             return self.try_gemv_kq6_rows_f32((1, n, k), q, x, y);
+        }
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", true, Store::Vulkan(codes), Store::Vulkan(sx), Store::Vulkan(sy)) =
+            (self, <T as Element>::NAME, crate::ops::tensor_cores(), &q.raw.store, &x.store, &y.store)
+        {
+            if q.numel() != n * k {
+                return Ok(false);
+            }
+            if x.len() < k || y.len() < n {
+                return Err(Error::ShapeMismatch);
+            }
+            let mut run = || dev.gemv_kq6_f32((n, k), codes, sx, sy);
+            return coop_timed(dev, mylodon_core::kernel::row::GEMV_KQ6, (1, n, k), &mut run);
         }
         Ok(false)
     }
@@ -3599,7 +4310,10 @@ impl Backend {
         x: &Buffer<T>,
         y: &mut Buffer<f32>,
     ) -> Result<bool, Error> {
-        self.cuda_scores_dense(dims, w, x, y)
+        #[cfg(feature = "cuda")]
+        return self.cuda_scores_dense(dims, w, x, y);
+        #[cfg(not(feature = "cuda"))]
+        Ok(false)
     }
 
     /// [`Self::try_gemv_rows_f32`]'s scores, bit for bit, from the `Q6_K` blocks `raw` its dense head
@@ -3615,7 +4329,10 @@ impl Backend {
         x: &Buffer<T>,
         y: &mut Buffer<f32>,
     ) -> Result<bool, Error> {
-        self.cuda_scores_table(dims, raw, x, y)
+        #[cfg(feature = "cuda")]
+        return self.cuda_scores_table(dims, raw, x, y);
+        #[cfg(not(feature = "cuda"))]
+        Ok(false)
     }
 
     /// Whether a tied word table held as its `Q6_K` blocks serves lookups, the greedy screen and the
@@ -3631,7 +4348,7 @@ impl Backend {
     }
 
     /// A `Q8_0` or `Q5_K` tensor (`raw`, `numel` weights) expanded into `out`. `Ok(false)`, having
-    /// done nothing, unless CUDA with the entry and `bf16`.
+    /// done nothing, elsewhere, without the entry, or not `bf16`.
     ///
     /// # Errors
     /// [`Error::ShapeMismatch`] if `out` is too short, [`Error::Device`] if the launch is refused.
@@ -3673,11 +4390,21 @@ impl Backend {
             })?;
             return Ok(true);
         }
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", Store::Vulkan(codes), Store::Vulkan(dst)) =
+            (self, <T as Element>::NAME, &raw.store, &out.store)
+        {
+            if out.len() < numel || raw.len() < numel / kind.values() * kind.words() {
+                return Err(Error::ShapeMismatch);
+            }
+            let mut run = || dev.dq_more(kind, numel, codes, dst);
+            return coop_timed(dev, crate::profile::GEMV_Q4_TC, (1, 1, numel), &mut run);
+        }
         Ok(false)
     }
 
-    /// `Ok(false)`, having done nothing, unless CUDA with the entries, `bf16` and whole blocks to a
-    /// row.
+    /// Vulkan, fast mode: `wgsl/gemv_kqmore.wgsl`, a launch a token, `n` even. `Ok(false)`, having
+    /// done nothing, elsewhere, without the entries, or unless `bf16` and whole blocks to a row.
     ///
     /// # Errors
     /// [`Error::ShapeMismatch`] if a buffer is too short, [`Error::Device`] if the launch is
@@ -3739,6 +4466,20 @@ impl Backend {
             }
             return Ok(true);
         }
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", true, Store::Vulkan(codes), Store::Vulkan(sx), Store::Vulkan(sy)) =
+            (self, <T as Element>::NAME, crate::ops::tensor_cores(), &raw.store, &x.store, &y.store)
+        {
+            if numel != n * k
+                || x.len() < m * k
+                || y.len() < m * n
+                || raw.len() < numel / kind.values() * kind.words()
+            {
+                return Err(Error::ShapeMismatch);
+            }
+            let mut run = || dev.gemv_more(kind, (m, n, k), codes, (sx, sy));
+            return coop_timed(dev, crate::profile::GEMV_Q4_TC, (m, n, k), &mut run);
+        }
         Ok(false)
     }
 
@@ -3775,7 +4516,7 @@ impl Backend {
             })?;
             return Ok(true);
         }
-        Ok(false)
+        self.kq_dq_rows(mylodon_core::kernel::row::DQ_KQ4, &q.raw, q.numel(), out)
     }
 
     /// `y = W · x` for one token, `W` the `Q4_K` `[n, k]` `q`: the file's codes read once, no
@@ -3813,6 +4554,133 @@ impl Backend {
             })?;
             return Ok(true);
         }
+        self.kq_gemv_rows(mylodon_core::kernel::row::GEMV_KQ4, (n, k), (&q.raw, q.numel()), x, y)
+    }
+
+    /// [`Self::try_gemv_kq4`] for up to three `Q4_K` projections of one input `x` (`k` wide), each
+    /// `(weight, output, rows)`, in one launch. `Ok(false)`, having done nothing, unless CUDA with
+    /// the entry, `bf16`, one to three groups and `k % 64 == 0`.
+    ///
+    /// # Errors
+    /// [`Error::ShapeMismatch`] if a buffer is too short, [`Error::Device`] if the launch is
+    /// refused.
+    #[allow(unused_variables, reason = "the CPU-only build has no tensor cores")]
+    pub fn try_gemv_kq4_group<T: Word + Element>(
+        &self,
+        k: usize,
+        x: &Buffer<T>,
+        groups: &mut [(&crate::kq4::Kq4Buffers, &mut Buffer<T>, usize)],
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(dev) = self {
+            use cudarc::driver::DevicePtrMut as _;
+            let Some([_, _, func, _]) = dev.tc_kq4() else { return Ok(false) };
+            if <T as Element>::NAME != "bf16"
+                || groups.is_empty()
+                || groups.len() > 3
+                || k == 0
+                || !k.is_multiple_of(64)
+                || groups.iter().any(|(q, _, n)| *n == 0 || q.numel() != n * k)
+            {
+                return Ok(false);
+            }
+            if x.len() < k || groups.iter().any(|(_, y, n)| y.len() < *n) {
+                return Err(Error::ShapeMismatch);
+            }
+            let stream = dev.stream();
+            let count = groups.len();
+            let mut rows = [crate::cuda::Kq4Rows::default(); 3];
+            let mut widest = 0u32;
+            for (i, (q, y, n)) in groups.iter_mut().enumerate() {
+                let Store::Cuda(c) = &mut y.store else { return Err(Error::LoweringUnavailable) };
+                rows[i] =
+                    crate::cuda::Kq4Rows { raw: cuda_addr(dev, &q.raw)?, y: c.device_ptr_mut(stream).0, n: u(*n)? };
+                widest = widest.max(rows[i].n);
+            }
+            // An unused slot repeats the last group: its grid row is never launched.
+            for i in count..3 {
+                rows[i] = rows[count - 1];
+            }
+            let Store::Cuda(sx) = &x.store else { return Err(Error::LoweringUnavailable) };
+            let (kk, groups_y) = (u(k)?, u(count)?);
+            timed(dev, crate::profile::GEMV_Q4_TC, &mut || {
+                let mut l = crate::cuda::Launch::new(stream, func);
+                l.arg(&rows[0]).arg(&rows[1]).arg(&rows[2]).arg(sx).arg(&kk);
+                go_xy(l, (widest.div_ceil(4), groups_y), 128)
+            })?;
+            return Ok(true);
+        }
+        // Vulkan, fast mode: `wgsl/gemv_kq4_x3.wgsl`, the groups in one launch (each from element 0).
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(_) = self {
+            return match groups {
+                [(q0, y0, n0)] => self.try_gemv_kq4_group_at(k, x, &mut [Some((*q0, &mut **y0, *n0, 0))]),
+                [(q0, y0, n0), (q1, y1, n1)] => self.try_gemv_kq4_group_at(
+                    k,
+                    x,
+                    &mut [Some((*q0, &mut **y0, *n0, 0)), Some((*q1, &mut **y1, *n1, 0))],
+                ),
+                [(q0, y0, n0), (q1, y1, n1), (q2, y2, n2)] => self.try_gemv_kq4_group_at(
+                    k,
+                    x,
+                    &mut [
+                        Some((*q0, &mut **y0, *n0, 0)),
+                        Some((*q1, &mut **y1, *n1, 0)),
+                        Some((*q2, &mut **y2, *n2, 0)),
+                    ],
+                ),
+                _ => Ok(false),
+            };
+        }
+        Ok(false)
+    }
+
+    /// Vulkan, fast mode: up to three `Q4_K` one-token products of one `x` (`k` wide) in one launch,
+    /// each `(weight, output, rows, at)` written into its output from element `at` (a decode step's
+    /// value at its cache row). `Ok(false)`, having done nothing, elsewhere or outside the
+    /// launch's shapes.
+    ///
+    /// # Errors
+    /// [`Error::ShapeMismatch`] if a buffer is too short, [`Error::Device`] if the launch is
+    /// refused.
+    #[allow(unused_variables, reason = "builds without Vulkan have no such launch")]
+    pub fn try_gemv_kq4_group_at<T: Word + Element>(
+        &self,
+        k: usize,
+        x: &Buffer<T>,
+        groups: &mut [Kq4GroupAt<'_, T>],
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", true, Store::Vulkan(sx)) =
+            (self, <T as Element>::NAME, crate::ops::tensor_cores(), &x.store)
+        {
+            if groups.is_empty() || groups.len() > 3 || x.len() < k {
+                return Ok(false);
+            }
+            // The groups' buffers in an array of three (no allocation a step).
+            let mut views: [Option<(&wgpu::Buffer, &wgpu::Buffer, usize, usize)>; 3] = [None; 3];
+            for (slot, g) in views.iter_mut().zip(groups.iter()) {
+                let Some((q, y, n, at)) = g else { return Ok(false) };
+                if q.numel() != *n * k {
+                    return Ok(false);
+                }
+                if at.checked_add(*n).is_none_or(|end| end > y.len()) {
+                    return Err(Error::ShapeMismatch);
+                }
+                let (Store::Vulkan(c), Store::Vulkan(sy)) = (&q.raw.store, &y.store) else {
+                    return Err(Error::LoweringUnavailable);
+                };
+                *slot = Some((c, sy, *n, *at));
+            }
+            let count = groups.len();
+            let mut run = || match views {
+                [Some(a), None, None] => dev.gemv_kq4_group(k, sx, &[a]),
+                [Some(a), Some(b), None] => dev.gemv_kq4_group(k, sx, &[a, b]),
+                [Some(a), Some(b), Some(c)] => dev.gemv_kq4_group(k, sx, &[a, b, c]),
+                _ => Ok(false),
+            };
+            return coop_timed(dev, mylodon_core::kernel::row::GEMV_KQ4, (1, count, k), &mut run);
+        }
         Ok(false)
     }
 
@@ -3831,6 +4699,29 @@ impl Backend {
         (gate, up): (&crate::kq4::Kq4Buffers, &crate::kq4::Kq4Buffers),
         h: &mut Buffer<T>,
     ) -> Result<bool, Error> {
+        // Vulkan: `wgsl/gemv_kq4_swiglu.wgsl` (fast mode): one launch, where two products and the
+        // row entry's `ACT_FWD` wrote both rows out and read them back.
+        #[cfg(feature = "vulkan")]
+        if let (
+            Backend::Vulkan(dev),
+            "bf16",
+            true,
+            Store::Vulkan(sx),
+            Store::Vulkan(sg),
+            Store::Vulkan(su),
+            Store::Vulkan(sh),
+        ) =
+            (self, <T as Element>::NAME, crate::ops::tensor_cores(), &x.store, &gate.raw.store, &up.raw.store, &h.store)
+        {
+            if gate.numel() != n * k || up.numel() != n * k {
+                return Ok(false);
+            }
+            if x.len() < k || h.len() < n {
+                return Err(Error::ShapeMismatch);
+            }
+            let mut run = || dev.gemv_swiglu((n, k), sx, (sg, su), sh);
+            return coop_timed(dev, mylodon_core::kernel::row::GEMV_KQ4, (1, n, k), &mut run);
+        }
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
             let Some([_, _, _, func]) = dev.tc_kq4() else { return Ok(false) };
@@ -4505,6 +5396,10 @@ impl Backend {
         if let Backend::Cuda(dev) = self {
             return dev.decode_entry(d).is_some();
         }
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(_) = self {
+            return d > 0;
+        }
         false
     }
 
@@ -4569,6 +5464,33 @@ impl Backend {
                 go_xy(l, (h, qn), 32 * warps)
             })?;
             return Ok(true);
+        }
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(_) = self {
+            return self.attn_decode_rows((heads, kv_heads, d, keys, queries), (scale, 0), q, k, v, out);
+        }
+        Ok(false)
+    }
+
+    /// [`Self::try_attn_decode`] with each query over its own last `window` keys, itself included
+    /// (Gemma 3's local layers): one launch for all of them. `Ok(false)`, having done nothing, off
+    /// Vulkan, where the caller gives each query a [`View`] of its window instead.
+    ///
+    /// # Errors
+    /// As [`Self::try_attn_decode`].
+    #[allow(unused_variables, reason = "only the Vulkan build has the windowed kernel")]
+    pub fn try_attn_decode_window<T: Word + Element>(
+        &self,
+        shape: (usize, usize, usize, usize, usize),
+        (scale, window): (f32, usize),
+        q: &Buffer<T>,
+        k: &Buffer<T>,
+        v: &Buffer<T>,
+        out: &mut Buffer<T>,
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan(_) = self {
+            return self.attn_decode_rows(shape, (scale, window), q, k, v, out);
         }
         Ok(false)
     }
@@ -4722,6 +5644,39 @@ impl Backend {
         Ok(false)
     }
 
+    /// A prompt's keys and values (`[tokens, kv_heads, d]`) into the cache's buffers from element
+    /// `dst_at` and, for the prompt attention that follows, as its `f16` operand, in one launch
+    /// (Vulkan, `wgsl/kv_store_h.wgsl`; the copies and the attention's conversion it replaces, the
+    /// same bytes). Call it just before that attention with the same `k` and `v`. `Ok(false)`,
+    /// having done nothing, elsewhere or where that attention will not take it (then copy).
+    ///
+    /// # Errors
+    /// [`Error::ShapeMismatch`] if a buffer is too short, [`Error::Device`] if the launch is
+    /// refused.
+    #[allow(unused_variables, reason = "only Vulkan has the launch")]
+    pub fn try_kv_store_half<T: Word + Element>(
+        &self,
+        (tokens, heads, kv_heads, d): (usize, usize, usize, usize),
+        (k, v): (&Buffer<T>, &Buffer<T>),
+        (ck, cv): (&mut Buffer<T>, &mut Buffer<T>),
+        dst_at: usize,
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16") = (self, <T as Element>::NAME) {
+            let n = tokens * kv_heads * d;
+            if k.len < n || v.len < n || dst_at.checked_add(n).is_none_or(|e| e > ck.len || e > cv.len) {
+                return Err(Error::ShapeMismatch);
+            }
+            let (Store::Vulkan(sk), Store::Vulkan(sv), Store::Vulkan(sck), Store::Vulkan(scv)) =
+                (&k.store, &v.store, &ck.store, &cv.store)
+            else {
+                return Err(Error::LoweringUnavailable);
+            };
+            return dev.kv_store_half((tokens, heads, kv_heads, d), (sk, sv), (sck, scv), dst_at);
+        }
+        Ok(false)
+    }
+
     /// One decode step's new keys and values into their `b` sessions' caches: row `i` of `k_rows` /
     /// `v_rows` (`[b, width]`) to row `keys[i] - 1` of session `i`'s caches (`table`,
     /// [`Self::decode_table`]). A copy. `Ok(false)`, having done nothing, unless CUDA with the
@@ -4763,6 +5718,230 @@ impl Backend {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// `Ok(false)`, having done nothing, outside fast mode, `bf16` or the kernel's shapes. The
+    /// caller checked the buffers' lengths.
+    #[cfg(feature = "vulkan")]
+    #[allow(clippy::trivially_copy_pass_by_ref, reason = "`Backend`'s size depends on the compiled lowerings")]
+    fn attn_decode_wgsl<T: Word + Element>(
+        &self,
+        (heads, kv_heads, d, keys, queries): (usize, usize, usize, usize, usize),
+        (scale, window): (f32, usize),
+        q: &Buffer<T>,
+        k: &Buffer<T>,
+        v: &Buffer<T>,
+        out: &mut Buffer<T>,
+    ) -> Result<bool, Error> {
+        if !crate::ops::tensor_cores() || <T as Element>::NAME != "bf16" {
+            return Ok(false);
+        }
+        let (Backend::Vulkan(dev), Store::Vulkan(sq), Store::Vulkan(sk), Store::Vulkan(sv), Store::Vulkan(so)) =
+            (self, &q.store, &k.store, &v.store, &out.store)
+        else {
+            return Ok(false);
+        };
+        let past = keys - 1;
+        // (With a window, the most keys a query sees: the parts cut those.)
+        let total = crate::vulkan::in_window(past + queries, window);
+        let part_keys = 32usize.clamp(1, crate::vulkan::Device::ATTN_PART_KEYS);
+        // (Past 8,192 keys the parts grow, not their number.)
+        let parts = total
+            .div_ceil(part_keys)
+            .min(ATTN_WGSL_PARTS_MAX)
+            .max(total.div_ceil(crate::vulkan::Device::ATTN_PART_KEYS))
+            .max(1);
+        let per = total.div_ceil(parts);
+        if parts <= ATTN_WGSL_PARTS_MAX {
+            let (shape, at) = ((heads, kv_heads, d), (scale, window));
+            let done = if parts == 1 {
+                let mut run = || dev.attn_dec(shape, (past, queries), (1, per), at, (sq, sk, sv), (so, 0), None);
+                coop_timed(dev, mylodon_core::kernel::row::ATTN_DEC_PART, (total, heads, d), &mut run)?
+            } else {
+                let run_of = attn_run(dev, (heads, d), (queries, parts));
+                if run_of < queries {
+                    return self.attn_decode_runs((shape, (past, queries), (parts, per), at), run_of, q, k, v, out);
+                }
+                let rows = queries * heads;
+                let (acc, ml) = (self.scratch::<f32>(rows * parts * d)?, self.scratch::<f32>(rows * parts * 2)?);
+                let (Store::Vulkan(sa), Store::Vulkan(sm)) = (&acc.store, &ml.store) else {
+                    return Err(Error::LoweringUnavailable);
+                };
+                let mut run =
+                    || dev.attn_dec(shape, (past, queries), (parts, per), at, (sq, sk, sv), (so, 0), Some((sa, sm)));
+                let done = coop_timed(dev, mylodon_core::kernel::row::ATTN_DEC_PART, (total, heads, d), &mut run)?;
+                // The partials met by `wgsl/attn_combine.wgsl` where it runs, else the row entry.
+                if done && !dev.attn_combine((rows, parts, d), sa, sm, (so, 0))? {
+                    use mylodon_core::kernel::row::ATTN_DEC_COMBINE;
+                    let combine = RowOp { p0: u(parts)?, ..RowOp::new(ATTN_DEC_COMBINE, rows, d) };
+                    let args = RowArgs { fa: Some(&acc), fb: Some(&ml), d: Some(out), ..RowArgs::default() };
+                    self.launch(rows, combine, args)?;
+                }
+                done
+            };
+            if done {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// [`Self::attn_decode_wgsl`]'s split attention `run_of` queries at a time, over the same parts and so to the same
+    /// bits: a query's sums are its own. The partials are `queries · heads · parts` rows, 1.7 GB for a pass of 512
+    /// tokens after 6,144 (Qwen3-4B; an 8 GB card had no room), and from 4,096 keys on too many workgroups for one
+    /// launch. Every run uses the same two buffers, of one length whatever the pass, so the pool keeps one pair.
+    #[cfg(feature = "vulkan")]
+    #[allow(clippy::trivially_copy_pass_by_ref, reason = "`Backend`'s size depends on the compiled lowerings")]
+    #[allow(clippy::type_complexity, reason = "the attention problem and its split")]
+    fn attn_decode_runs<T: Word + Element>(
+        &self,
+        ((heads, kv_heads, d), (past, queries), (parts, per), at): (
+            (usize, usize, usize),
+            (usize, usize),
+            (usize, usize),
+            (f32, usize),
+        ),
+        run_of: usize,
+        q: &Buffer<T>,
+        k: &Buffer<T>,
+        v: &Buffer<T>,
+        out: &mut Buffer<T>,
+    ) -> Result<bool, Error> {
+        use mylodon_core::kernel::row::{ATTN_DEC_COMBINE, ATTN_DEC_PART};
+        let Backend::Vulkan(dev) = self else { return Ok(false) };
+        let floats = attn_partials_most().max(run_of * heads * parts * d);
+        let (acc, ml) = (self.scratch::<f32>(floats)?, self.scratch::<f32>(floats.div_ceil(d) * 2)?);
+        // Heads over 128 wide are met by the row entry, which writes from a buffer's start: a run's rows, then a copy.
+        let mut own = None;
+        let mut first = 0;
+        while first < queries {
+            let n = run_of.min(queries - first);
+            let (rows, start) = (n * heads, first * heads * d);
+            let from = (start * <T as Word>::BYTES) as u64;
+            let (Store::Vulkan(sq), Store::Vulkan(sk), Store::Vulkan(sv), Store::Vulkan(so)) =
+                (&q.store, &k.store, &v.store, &out.store)
+            else {
+                return Ok(false);
+            };
+            let (Store::Vulkan(sa), Store::Vulkan(sm)) = (&acc.store, &ml.store) else {
+                return Err(Error::LoweringUnavailable);
+            };
+            let shape = (heads, kv_heads, d);
+            let mut run =
+                || dev.attn_dec(shape, (past + first, n), (parts, per), at, (sq, sk, sv), (so, from), Some((sa, sm)));
+            if !coop_timed(dev, ATTN_DEC_PART, (past + first + n, heads, d), &mut run)? {
+                // The shape is the same for every run: refused at the first, nothing was written.
+                return if first == 0 { Ok(false) } else { Err(Error::LoweringUnavailable) };
+            }
+            if !dev.attn_combine((rows, parts, d), sa, sm, (so, from))? {
+                let piece = match &mut own {
+                    Some(b) => b,
+                    None => own.insert(self.scratch::<T>(run_of * heads * d)?),
+                };
+                let combine = RowOp { p0: u(parts)?, ..RowOp::new(ATTN_DEC_COMBINE, rows, d) };
+                let args = RowArgs { fa: Some(&acc), fb: Some(&ml), d: Some(&mut *piece), ..RowArgs::default() };
+                self.launch(rows, combine, args)?;
+                self.copy(piece, 0, out, start, rows * d)?;
+            }
+            first += n;
+        }
+        Ok(true)
+    }
+
+    /// [`Self::try_attn_decode`] on the row entry: `ATTN_FWD_AT`, the shared attention body with
+    /// the queries following `keys - 1` keys already in the cache (the CPU `Llama`'s cached
+    /// decode, and what the uncached forward's last rows compute). Its `ia` is `[past, 0, past +
+    /// queries]`: `past` for the body, then one sequence's offsets, which the body reads the same
+    /// however long the bound buffer is (a pooled buffer may be longer than the three words).
+    #[cfg(feature = "vulkan")]
+    #[allow(clippy::trivially_copy_pass_by_ref, reason = "`Backend`'s size depends on the compiled lowerings")]
+    fn attn_decode_rows<T: Word + Element>(
+        &self,
+        (heads, kv_heads, d, keys, queries): (usize, usize, usize, usize, usize),
+        (scale, window): (f32, usize),
+        q: &Buffer<T>,
+        k: &Buffer<T>,
+        v: &Buffer<T>,
+        out: &mut Buffer<T>,
+    ) -> Result<bool, Error> {
+        use mylodon_core::kernel::attention::Params;
+        if d == 0
+            || kv_heads == 0
+            || !heads.is_multiple_of(kv_heads)
+            || heads > 0xFFFF
+            || kv_heads > 0xFFFF
+            || keys == 0
+            || queries == 0
+        {
+            return Ok(false);
+        }
+        let kv = (keys + queries - 1) * kv_heads * d;
+        if q.len() < queries * heads * d || out.len() < queries * heads * d || k.len() < kv || v.len() < kv {
+            return Err(Error::ShapeMismatch);
+        }
+        let past = keys - 1;
+        let word = |n: usize| i32::try_from(n).map_err(|_| Error::Geometry);
+        if self.attn_decode_wgsl((heads, kv_heads, d, keys, queries), (scale, window), q, k, v, out)? {
+            return Ok(true);
+        }
+        // Past `DECODE_SPLIT_MIN` keys, flash-decoding: each row's keys cut into parts of about
+        // `DECODE_PART_KEYS`, a lane group each (`ATTN_DEC_PART`), then met (`ATTN_DEC_COMBINE`).
+        // One lane group walked every key in turn (the 0.6B's decode 32 -> 22 tok/s from 16 to 64
+        // keys).
+        let parts = if keys >= DECODE_SPLIT_MIN { keys / DECODE_PART_KEYS } else { 1 }
+            .clamp(1, DECODE_PARTS_MAX);
+        // (The parts' entry has no window; the single pass below does.)
+        if parts > 1 && window == 0 {
+            use mylodon_core::kernel::row::{ATTN_DEC_COMBINE, ATTN_DEC_PART};
+            let rows = queries * heads;
+            let ia = self.upload_scratch(&[word(past)?, word(parts)?])?;
+            let (mut acc, mut ml) = (self.scratch::<f32>(rows * parts * d)?, self.scratch::<f32>(rows * parts * 2)?);
+            let op = RowOp {
+                p0: Params::heads_word(u(heads)?, u(kv_heads)?),
+                p1: Params::mask_word(0, true),
+                p2: scale,
+                p3: 0.0,
+                ..RowOp::new(ATTN_DEC_PART, queries, d)
+            };
+            let part_args = RowArgs {
+                a: Some(q),
+                b: Some(k),
+                c: Some(v),
+                ia: Some(&ia),
+                fc: Some(&mut acc),
+                fd: Some(&mut ml),
+                ..RowArgs::default()
+            };
+            self.launch(rows * parts, op, part_args)?;
+            let combine = RowOp { p0: u(parts)?, ..RowOp::new(ATTN_DEC_COMBINE, rows, d) };
+            let args = RowArgs { fa: Some(&acc), fb: Some(&ml), d: Some(out), ..RowArgs::default() };
+            self.launch(rows, combine, args)?;
+            return Ok(true);
+        }
+        let ia = self.upload_scratch(&[word(past)?, 0, word(past + queries)?])?;
+        let mut lse = self.scratch::<f32>(queries * heads)?;
+        let op = RowOp {
+            p0: Params::heads_word(u(heads)?, u(kv_heads)?),
+            p1: Params::mask_word(u(window)?, true),
+            p2: scale,
+            p3: 0.0,
+            ..RowOp::new(mylodon_core::kernel::row::ATTN_FWD_AT, queries, d)
+        };
+        let args = RowArgs {
+            a: Some(q),
+            b: Some(k),
+            c: Some(v),
+            d: Some(out),
+            fc: Some(&mut lse),
+            ia: Some(&ia),
+            e: None,
+            f: None,
+            fa: None,
+            fb: None,
+            fd: None,
+        };
+        self.launch(queries * heads, op, args)?;
+        Ok(true)
     }
 
     /// [`Self::try_gemm_tc_q4`] for three products of the same `a` in one launch: each group `(W,
@@ -5013,6 +6192,28 @@ impl Backend {
             timed(dev, mylodon_core::kernel::row::RMS_FWD, &mut run)?;
             return Ok(true);
         }
+        // Vulkan: `wgsl/rms.wgsl`, a row a 256-lane workgroup with the row opcode's bits (its sum
+        // order and exact root), where the row body held a decode step's row in one 32-lane
+        // workgroup. No quantiser: with `q` the row launches stay.
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", None) = (self, <T as Element>::NAME, &q) {
+            let (Store::Vulkan(sa), Store::Vulkan(sw), Store::Vulkan(sy), Store::Vulkan(sr)) =
+                (&a.store, &w.store, &y.store, &rstd.store)
+            else {
+                return Err(Error::LoweringUnavailable);
+            };
+            let add = match &add {
+                Some((res, x)) => {
+                    let (Store::Vulkan(r), Store::Vulkan(x)) = (&res.store, &x.store) else {
+                        return Err(Error::LoweringUnavailable);
+                    };
+                    Some((r, x))
+                }
+                None => None,
+            };
+            let mut run = || dev.rms_fwd((rows, cols), eps, alpha, sa, add, sw, sy, sr);
+            return coop_timed(dev, mylodon_core::kernel::row::RMS_FWD, (rows, cols, 1), &mut run);
+        }
         Ok(false)
     }
 
@@ -5145,6 +6346,16 @@ impl Backend {
             }
             return Ok(true);
         }
+        // Vulkan: the forward on `wgsl/swiglu.wgsl` (the same arithmetic); the backward stays on the
+        // row entries.
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", None) = (self, <T as Element>::NAME, &backward) {
+            let (Store::Vulkan(se), Store::Vulkan(sg), Store::Vulkan(sh)) = (&e.store, &g.store, &h.store) else {
+                return Err(Error::LoweringUnavailable);
+            };
+            let mut run = || dev.swiglu((rows, cols), se, sg, sh);
+            return coop_timed(dev, mylodon_core::kernel::row::ACT_FWD, (n, 1, 1), &mut run);
+        }
         Ok(false)
     }
 
@@ -5210,6 +6421,64 @@ impl Backend {
         Ok(false)
     }
 
+    /// Vulkan, fast mode: a decode step's per-head `RMSNorm` (Llama variant: `qn`, `kn` the norms'
+    /// weights, `eps`) then [`Self::try_rope_tc_at`]'s rope, in one launch: `q` normed and rotated
+    /// into `out_q`, `k` into `out_k[at..]`, the norms the row opcode `RMS_FWD`'s bits. `Ok(false)`,
+    /// having done nothing, elsewhere (the caller runs the two norms and the rope).
+    ///
+    /// # Errors
+    /// [`Error::ShapeMismatch`] if a buffer is too short, [`Error::Device`] if the launch is
+    /// refused.
+    #[allow(unused_variables, reason = "builds without Vulkan have no such launch")]
+    #[expect(clippy::too_many_arguments, reason = "the norm and rope problem and its outputs")]
+    pub fn try_rope_norm_at<T: Word + Element>(
+        &self,
+        (pos, rows): (usize, usize),
+        (heads, heads_k, d): (usize, usize, usize),
+        (q, k): (&Buffer<T>, &Buffer<T>),
+        (qn, kn, eps): (&Buffer<T>, &Buffer<T>, f32),
+        (cos, sin): (&Buffer<f32>, &Buffer<f32>),
+        out_q: &mut Buffer<T>,
+        (out_k, at): (&mut Buffer<T>, usize),
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "vulkan")]
+        if let (Backend::Vulkan(dev), "bf16", true) = (self, <T as Element>::NAME, crate::ops::tensor_cores()) {
+            if heads_k == 0 || heads_k > heads || rows == 0 {
+                return Ok(false);
+            }
+            let (row, span) = (pos * d, rows * d);
+            if cos.len() < row + span
+                || sin.len() < row + span
+                || out_k.len() < at + rows * heads_k * d
+                || q.len() < rows * heads * d
+                || k.len() < rows * heads_k * d
+                || out_q.len() < rows * heads * d
+                || qn.len() < d
+                || kn.len() < d
+            {
+                return Err(Error::ShapeMismatch);
+            }
+            let (
+                Store::Vulkan(sq),
+                Store::Vulkan(sk),
+                Store::Vulkan(sqn),
+                Store::Vulkan(skn),
+                Store::Vulkan(sc),
+                Store::Vulkan(ss),
+                Store::Vulkan(soq),
+                Store::Vulkan(sok),
+            ) = (&q.store, &k.store, &qn.store, &kn.store, &cos.store, &sin.store, &out_q.store, &out_k.store)
+            else {
+                return Err(Error::LoweringUnavailable);
+            };
+            let mut run = || {
+                dev.rope_norm_at((rows, heads, heads_k, d), (pos, at, eps), (sq, sk), (sqn, skn), (sc, ss), soq, sok)
+            };
+            return coop_timed(dev, mylodon_core::kernel::row::ROPE, (rows, heads, d), &mut run);
+        }
+        Ok(false)
+    }
+
     /// [`Self::try_rope_tc`] for `rows` tokens at positions `pos..pos + rows`: the tables' rows
     /// read where they lie, and the rotated keys written at `out_k[at..]` (their cache rows), where
     /// the rows were copied out and the keys copied in. `Ok(false)`, having done nothing, as
@@ -5230,6 +6499,36 @@ impl Backend {
         out_q: &mut Buffer<T>,
         (out_k, at): (&mut Buffer<T>, usize),
     ) -> Result<bool, Error> {
+        // Vulkan: `wgsl/rope_at.wgsl`, the row opcode's arithmetic with the table row and the cache
+        // offset as launch words (a launch binds whole buffers, so the row path copied both).
+        #[cfg(feature = "vulkan")]
+        if let (
+            Backend::Vulkan(dev),
+            "bf16",
+            Store::Vulkan(sq),
+            Store::Vulkan(sk),
+            Store::Vulkan(sc),
+            Store::Vulkan(ss),
+            Store::Vulkan(soq),
+            Store::Vulkan(sok),
+        ) = (self, <T as Element>::NAME, &q.store, &k.store, &cos.store, &sin.store, &out_q.store, &out_k.store)
+        {
+            if heads_k == 0 || heads_k > heads || rows == 0 {
+                return Ok(false);
+            }
+            let (row, span) = (pos * d, rows * d);
+            if cos.len() < row + span
+                || sin.len() < row + span
+                || out_k.len() < at + rows * heads_k * d
+                || q.len() < rows * heads * d
+                || k.len() < rows * heads_k * d
+                || out_q.len() < rows * heads * d
+            {
+                return Err(Error::ShapeMismatch);
+            }
+            let mut run = || dev.rope_at((rows, heads, heads_k, d), (pos, at), (sq, sk), (sc, ss), soq, sok);
+            return coop_timed(dev, mylodon_core::kernel::row::ROPE, (rows, heads, d), &mut run);
+        }
         #[cfg(feature = "cuda")]
         if let Backend::Cuda(dev) = self {
             let Some(func) = dev.tc_elem(4) else { return Ok(false) };
@@ -5322,13 +6621,79 @@ impl Backend {
             Backend::Cpu => Err(Error::LoweringUnavailable),
             #[cfg(feature = "cuda")]
             Backend::Cuda(dev) => launch_cuda(dev, grid, op, args),
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan(dev) => launch_vulkan(dev, grid, op, &args),
         }
     }
 }
 
-#[cfg(feature = "cuda")]
+/// The fewest keys a Vulkan decode step's attention splits ([`Backend::try_attn_decode`]):
+/// below, the single pass and its bits.
+#[cfg(feature = "vulkan")]
+const DECODE_SPLIT_MIN: usize = 64;
+/// Keys a part of a split decode attention walks, about.
+#[cfg(feature = "vulkan")]
+const DECODE_PART_KEYS: usize = 32;
+/// The most parts a split decode attention takes.
+#[cfg(feature = "vulkan")]
+const DECODE_PARTS_MAX: usize = 32;
+/// The most parts the WGSL decode attention takes (past them, at 512 keys a part, the row entry).
+#[cfg(feature = "vulkan")]
+const ATTN_WGSL_PARTS_MAX: usize = 256;
+
+/// The `f32`s of partial sums a Vulkan attention over many queries holds at once ([`Backend::try_attn_decode`]): 64 MiB.
+/// No pass's bits depend on it.
+#[cfg(feature = "vulkan")]
+const ATTN_PARTIALS: usize = 16 << 20;
+
+#[cfg(feature = "vulkan")]
+fn attn_partials_most() -> usize {
+    ATTN_PARTIALS
+}
+
+/// How many of `queries` one launch of the split attention takes: all of them where their partials are within
+/// [`ATTN_PARTIALS`] and their workgroups within the device's grid, else as many as are, in runs whose rows start where
+/// a buffer may be bound.
+#[cfg(feature = "vulkan")]
+fn attn_run(dev: &crate::vulkan::Device, (heads, d): (usize, usize), (queries, parts): (usize, usize)) -> usize {
+    let most = attn_partials_most();
+    let (grid, align) = dev.grid_and_alignment();
+    let room = if most == 0 { usize::MAX } else { most / (heads * parts * d).max(1) };
+    let fits = room.min(grid / parts.max(1)).max(1);
+    if fits >= queries {
+        return queries;
+    }
+    // Rows of `bf16`: the fewest queries whose bytes are a whole number of alignments.
+    let row = heads * d * 2;
+    let step = (1..=align).find(|s| (s * row).is_multiple_of(align)).unwrap_or(1);
+    (fits / step * step).max(step)
+}
+
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 fn u(n: usize) -> Result<u32, Error> {
     u32::try_from(n).map_err(|_| Error::Geometry)
+}
+
+/// A Vulkan tensor-core GEMM launch, timed under opcode `op` while profiling (wall time around a
+/// synchronised launch, as `launch` times the rows).
+#[cfg(feature = "vulkan")]
+fn coop_timed(
+    dev: &crate::vulkan::Device,
+    op: u32,
+    (m, n, k): (usize, usize, usize),
+    run: &mut dyn FnMut() -> Result<bool, Error>,
+) -> Result<bool, Error> {
+    if !crate::profile::enabled() {
+        return run();
+    }
+    dev.wait()?;
+    let t0 = std::time::Instant::now();
+    let r = run();
+    dev.wait()?;
+    let t = t0.elapsed();
+    crate::profile::record(op, t);
+    crate::profile::record_shape(op, m, n, u(k)?, t);
+    r
 }
 
 #[cfg(feature = "cuda")]
@@ -5896,6 +7261,45 @@ fn launch_tc_lay_with<S: cudarc::driver::DeviceRepr, D: cudarc::driver::DeviceRe
     // theirs; one stream orders the launches); the grid is the tiles times the splits; `rs`, pushed
     // only for `gemm_tc_f16_blk_nn_w64_ab_rs`, holds `m` words (`try_gemm_tc_h16` checked).
     unsafe { launch.launch(cfg) }.map_err(crate::cuda::dev_err)
+}
+
+#[cfg(feature = "vulkan")]
+fn launch_vulkan<T: Word + Element>(
+    dev: &crate::vulkan::Device,
+    grid: usize,
+    op: RowOp,
+    args: &RowArgs<'_, T>,
+) -> Result<(), Error> {
+    fn vk<E: Word>(b: Option<&Buffer<E>>) -> Result<Option<&wgpu::Buffer>, Error> {
+        match b {
+            Some(Buffer { store: Store::Vulkan(v), .. }) => Ok(Some(v)),
+            None => Ok(None),
+            #[allow(unreachable_patterns)]
+            Some(_) => Err(Error::LoweringUnavailable),
+        }
+    }
+    let bindings = [
+        vk(args.a)?,
+        vk(args.b)?,
+        vk(args.c)?,
+        vk(args.d.as_deref())?,
+        vk(args.e.as_deref())?,
+        vk(args.f.as_deref())?,
+        vk(args.fa)?,
+        vk(args.fb)?,
+        vk(args.fc.as_deref())?,
+        vk(args.fd.as_deref())?,
+        vk(args.ia)?,
+    ];
+    let mut params = [0u8; 32];
+    params[0..4].copy_from_slice(&op.op.to_le_bytes());
+    params[4..8].copy_from_slice(&u(op.rows)?.to_le_bytes());
+    params[8..12].copy_from_slice(&u(op.cols)?.to_le_bytes());
+    params[12..16].copy_from_slice(&op.p0.to_le_bytes());
+    params[16..20].copy_from_slice(&op.p1.to_le_bytes());
+    params[20..24].copy_from_slice(&op.p2.to_le_bytes());
+    params[24..28].copy_from_slice(&op.p3.to_le_bytes());
+    dev.row_dispatch(<T as Element>::NAME, u(grid)?, &params, bindings)
 }
 
 /// The fewest blocks a fused ternary product launches with (fewer: the caller expands the weight

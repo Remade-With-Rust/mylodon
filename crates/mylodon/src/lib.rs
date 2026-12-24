@@ -53,6 +53,7 @@ mod memory;
 pub mod serve;
 pub use memory::{MIN_CAPABILITY, MIN_DRIVER, Memory, Need, need};
 pub use mylodon_data::Message;
+use mylodon_kernels::Lowering;
 use mylodon_engine::generate::Sampling;
 use mylodon_engine::{Ask, Constraint, GpuConfig, GpuSession, Out, ReplyOptions, parse_reply};
 pub use mylodon_engine::{Finish, TokenLogprob, ToolCall};
@@ -461,6 +462,20 @@ impl Model {
         // The card first: a machine that cannot run the model is told before anything is
         // prepared or loaded.
         let card = card()?;
+        // Through Vulkan, one reply at a time: the kernels that move several on together are CUDA's.
+        let single = card.lowering == Lowering::SpirV;
+        if single && options.sessions > 1 && !options.fewer_sessions {
+            return Err(format!("{}: one session at a time through Vulkan (`--sessions 1`)", card.name));
+        }
+        if single {
+            let bytes = mylodon_kernels::mapped::map(gguf).map_err(|e| format!("{}: {e}", gguf.display()))?;
+            memory::vulkan_serves(&bytes).map_err(|e| format!("{}: {e}", gguf.display()))?;
+            notice(&format!(
+                "{}: through Vulkan (experimental), one reply at a time. The first start on a card compiles its \
+                 kernels, which can take a minute or more; later ones are quicker",
+                card.name
+            ));
+        }
         let dir = prepared(gguf, options)?;
         let tokenizer = Arc::new(
             mylodon_data::HfTokenizer::from_file(&dir.join("tokenizer.json"))
@@ -475,10 +490,12 @@ impl Model {
         mylodon_models::qlora::set_prefix_chunk(options.prefix_chunk);
         // Every session's cache counted (`need`'s cache term is per position): what was asked for
         // first, then each smaller count that may be opened in its place.
+        let table;
         let needs: Vec<(usize, Need)> = {
             let bytes = mylodon_kernels::mapped::map(gguf).map_err(|e| format!("{}: {e}", gguf.display()))?;
+            table = memory::word_table(&bytes);
             let chunked = mylodon_models::qlora::prefix_chunk().is_some();
-            let asked = options.sessions.max(1);
+            let asked = if single { 1 } else { options.sessions.max(1) };
             let least = if options.fewer_sessions { 1 } else { asked };
             (least..=asked)
                 .rev()
@@ -497,14 +514,23 @@ impl Model {
             .spawn(move || {
                 let mut config = GpuConfig::defaults(dir.display().to_string(), PathBuf::new(), PathBuf::new());
                 config.max_seq = max_seq;
+                config.lowering = card.lowering;
                 let fit = fits(&card, &needs, budget, file.as_deref().unwrap_or("the model"), max_seq);
-                let (sessions, need, free_at_open) = match fit {
+                let (sessions, mut need, free_at_open) = match fit {
                     Ok(fit) => fit,
                     Err(e) => {
                         let _ = ready.send(Err(e));
                         return;
                     }
                 };
+                // A model's own word table on the card, in room nothing else needs; else in host
+                // memory.
+                let room = budget.map_or(free_at_open, |b| b.min(free_at_open));
+                let on_card = memory::table_fits(need, table, room);
+                mylodon_models::qlora::hold_word_table_on_card(on_card);
+                if on_card {
+                    need.weights += table;
+                }
                 let mut session = match GpuSession::open(&config, &dir) {
                     Ok(s) => s,
                     Err(e) => {
@@ -512,7 +538,7 @@ impl Model {
                         return;
                     }
                 };
-                let taken_at_open = free_at_open.saturating_sub(gpu_free().unwrap_or(free_at_open));
+                let taken_at_open = free_at_open.saturating_sub(gpu_free(card.lowering).unwrap_or(free_at_open));
                 let memory = Memory {
                     card: card.name.clone(),
                     capability: card.capability,
@@ -522,6 +548,13 @@ impl Model {
                     taken_at_open,
                     sessions,
                 };
+                // A card these kernels have not been tried on proves itself before it answers anyone.
+                if !card.tested
+                    && let Err(e) = known_answer(&mut session)
+                {
+                    let _ = ready.send(Err(format!("{}: {e}", card.name)));
+                    return;
+                }
                 let mut constraints = Constraints::new(session.token_bytes(), dir.clone());
                 if sessions > 1 {
                     run_pool(&mut session, (memory, fewer), &ready, &inbox, &count, &mut constraints);
@@ -554,7 +587,7 @@ impl Model {
                     });
                     events(match done {
                         Ok(c) => Event::Done(c),
-                        Err(e) => Event::Failed(e),
+                        Err(e) => Event::Failed(explained(e)),
                     });
                 }
             })
@@ -670,19 +703,163 @@ impl Drop for Model {
     }
 }
 
-/// The card at ordinal 0, checked: a driver, a card, new enough, a driver new enough for its
-/// kernels.
+/// The card a model runs on, whichever driver reaches it.
+struct Card {
+    name: String,
+    /// An NVIDIA card's compute capability; `(0, 0)` through Vulkan.
+    capability: (i32, i32),
+    /// Its memory in bytes; 0 where the driver does not say.
+    total: usize,
+    /// The CUDA version the NVIDIA driver is for; 0 through Vulkan.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code, reason = "read by the CUDA check"))]
+    driver: i32,
+    /// The kernels it runs.
+    lowering: Lowering,
+    /// Whether the kernels' answers were checked on this card: if not, a known question is asked
+    /// before the model opens ([`known_answer`]).
+    tested: bool,
+}
+
+/// Where [`notice`]s go.
+static NOTICE: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Have `show` told what a person waiting for [`Model::open`] would want to know, such as why a first
+/// start takes long. The first call decides; without one, nothing is said.
+pub fn on_notice(show: fn(&str)) {
+    let _ = NOTICE.set(show);
+}
+
+fn notice(text: &str) {
+    if let Some(show) = NOTICE.get() {
+        show(text);
+    }
+}
+
+/// The number [`known_answer`] hides in its question.
+const KNOWN: &str = "4071";
+
+/// Ask the model something with one right answer, in a prompt long enough for the kernels long prompts
+/// take, and check the reply: wrong arithmetic gives fluent nonsense, not an error.
+fn known_answer(session: &mut GpuSession) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let mut text = "Here is a list of boxes and their codes.\n".to_owned();
+    for (i, colour) in ["red", "blue", "white", "black", "pink", "brown", "grey", "orange"].into_iter().enumerate() {
+        let _ = writeln!(text, "The code of the {colour} box is {}.", 1318 + i * 1103);
+    }
+    let _ = writeln!(text, "The code of the green box is {KNOWN}.");
+    for (i, colour) in ["silver", "gold", "purple", "yellow"].into_iter().enumerate() {
+        let _ = writeln!(text, "The code of the {colour} box is {}.", 2207 + i * 1709);
+    }
+    text.push_str("What is the code of the green box? Reply with the number only.");
+    let message = Message { role: "user".to_owned(), content: text };
+    let request = Request { temperature: 0.0, thinking: Some(false), max_tokens: 48, ..Request::new(vec![message]) };
+    let mut unheard: Sink = Box::new(|_| {});
+    let (cancel, count) = (AtomicBool::new(false), AtomicUsize::new(0));
+    // Its cache is kept for the first conversation: a second beside one just dropped may not fit.
+    let reply = answer(session, &request, &cancel, &count, &mut unheard)?;
+    if reply.text.contains(KNOWN) {
+        return Ok(());
+    }
+    let said: String = reply.text.chars().take(80).collect();
+    Err(format!(
+        "its Vulkan driver gives wrong answers on Mylodon's kernels (a question whose answer is {KNOWN} was answered \
+         {said:?}): not served"
+    ))
+}
+
+/// The kernels this process serves with, from its first model on ([`card`]).
+static LOWERING: std::sync::OnceLock<Lowering> = std::sync::OnceLock::new();
+
+/// The card to serve on, checked. In a build with both drivers, CUDA where it can run and Vulkan
+/// where it cannot; `MYLODON_GPU=cuda` or `vulkan` asks for one.
+fn card() -> Result<Card, String> {
+    let asked = std::env::var("MYLODON_GPU").unwrap_or_default().to_lowercase();
+    if !matches!(asked.as_str(), "" | "cuda" | "vulkan") {
+        return Err(format!("MYLODON_GPU={asked}: it is cuda or vulkan"));
+    }
+    let mut why = Vec::new();
+    for (name, open) in [("cuda", cuda_card as fn() -> Result<Card, String>), ("vulkan", vulkan_card)] {
+        if !asked.is_empty() && asked != name {
+            continue;
+        }
+        match open() {
+            Ok(card) => {
+                let _ = LOWERING.set(card.lowering);
+                return Ok(card);
+            }
+            Err(e) if e.is_empty() => {}
+            Err(e) => why.push(e),
+        }
+    }
+    Err(if why.is_empty() {
+        "this build of mylodon cannot use that GPU: build it with `--features cuda` (NVIDIA) or `--features vulkan`"
+            .to_owned()
+    } else {
+        why.join("; and through Vulkan: ")
+    })
+}
+
+/// The NVIDIA card at ordinal 0: a driver, a card, both new enough. An empty error where this build
+/// has no CUDA kernels.
 #[cfg(feature = "cuda")]
-fn card() -> Result<mylodon_kernels::cuda::Card, String> {
+fn cuda_card() -> Result<Card, String> {
     use mylodon_kernels::cuda::NoCard;
     let card = mylodon_kernels::cuda::card(0).map_err(|e| match e {
-        NoCard::NoDriver => "no NVIDIA driver is installed (nvcuda.dll / libcuda.so was not found): Mylodon runs \
-                             on NVIDIA cards, through their driver"
-            .to_owned(),
+        NoCard::NoDriver => {
+            "no NVIDIA driver is installed (nvcuda.dll / libcuda.so was not found): Mylodon runs on NVIDIA cards \
+             through their driver"
+                .to_owned()
+        }
         NoCard::Driver(why) => format!("the NVIDIA driver found no card to use: {why}"),
     })?;
+    let card = Card {
+        name: card.name,
+        capability: card.capability,
+        total: card.total,
+        driver: card.driver,
+        lowering: Lowering::Nvptx,
+        tested: true,
+    };
     check_card(&card)?;
     Ok(card)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn cuda_card() -> Result<Card, String> {
+    Err(String::new())
+}
+
+/// The card Vulkan would open (the high-performance one, or the one asked for), looked at without
+/// opening it, which compiles its kernels. An empty error where this build has no Vulkan kernels.
+#[cfg(feature = "vulkan")]
+fn vulkan_card() -> Result<Card, String> {
+    use mylodon_kernels::vulkan;
+    let card = vulkan::card().map_err(|e| {
+        format!("no Vulkan card was found: {}", vulkan::last_vulkan_error().unwrap_or_else(|| e.to_string()))
+    })?;
+    if let Some(why) = card.refused {
+        return Err(format!("{} ({} {}): not served: {why}", card.name, card.driver, card.driver_info));
+    }
+    if !card.fast {
+        notice(&format!(
+            "{}: its driver does not offer the matrix units Mylodon's fast Vulkan kernels use, so replies will be \
+             many times slower",
+            card.name
+        ));
+    }
+    Ok(Card {
+        name: card.name,
+        capability: (0, 0),
+        total: card.memory.map_or(0, |m| usize::try_from(m.total).unwrap_or(usize::MAX)),
+        driver: 0,
+        lowering: Lowering::SpirV,
+        tested: card.tested,
+    })
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn vulkan_card() -> Result<Card, String> {
+    Err(String::new())
 }
 
 /// Whether `card` and its driver are new enough for the kernels: the sentence that says why
@@ -709,34 +886,14 @@ fn check_card(card: &Card) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(feature = "cuda"))]
-fn card() -> Result<Card, String> {
-    Err("this build of mylodon has no GPU lowering: build it with `--features cuda`".to_owned())
-}
-
-#[cfg(feature = "cuda")]
-use mylodon_kernels::cuda::Card;
-
-/// Stands in for the driver's card where no lowering is built (never made: [`card`] refuses).
-#[cfg(not(feature = "cuda"))]
-struct Card {
-    name: String,
-    capability: (i32, i32),
-    total: usize,
-}
-
 /// This process's device memory now, `(used, reserved)` bytes of the driver's pool its buffers
-/// come from: unlike the card's free count, no other process moves it.
-#[cfg(feature = "cuda")]
+/// come from: unlike the card's free count, no other process moves it. `None` through Vulkan.
 #[must_use]
 pub fn gpu_own_bytes() -> Option<(u64, u64)> {
-    mylodon_kernels::cuda::Device::open(0).ok()?.pool_bytes()
-}
-
-/// Stands in where no lowering is built.
-#[cfg(not(feature = "cuda"))]
-#[must_use]
-pub fn gpu_own_bytes() -> Option<(u64, u64)> {
+    #[cfg(feature = "cuda")]
+    if LOWERING.get() != Some(&Lowering::SpirV) {
+        return mylodon_kernels::cuda::Device::open(0).ok()?.pool_bytes();
+    }
     None
 }
 
@@ -761,15 +918,10 @@ pub fn pool_stats() -> mylodon_engine::PoolStats {
     mylodon_engine::pool_stats()
 }
 
-/// The card's free memory now (its context and kernels loaded first).
-#[cfg(feature = "cuda")]
-fn gpu_free() -> Option<u64> {
-    mylodon_kernels::cuda::Device::open(0).ok()?.mem_info().map(|(free, _)| free as u64)
-}
-
-#[cfg(not(feature = "cuda"))]
-fn gpu_free() -> Option<u64> {
-    None
+/// The card's free memory now (its context and kernels loaded first), where its driver says.
+fn gpu_free(lowering: Lowering) -> Option<u64> {
+    let be = mylodon_kernels::backend::Backend::open(lowering).ok()?;
+    be.card_memory().map(|(free, _)| free as u64)
 }
 
 /// `asked` positions, or the fewer the model prepared at `dir` reaches: Phi-3's longrope is served
@@ -791,7 +943,15 @@ fn fits(
     file: &str,
     max_seq: usize,
 ) -> Result<(usize, Need, u64), String> {
-    let free = gpu_free().ok_or_else(|| {
+    let free = gpu_free(card.lowering);
+    // Vulkan may not say what is free: the budget if one was given, else the least that was asked for,
+    // and the driver refuses what it cannot hold.
+    if free.is_none() && card.lowering == Lowering::SpirV {
+        let least = needs.last().copied().ok_or("no sessions were asked for")?;
+        let (n, need) = budget.and_then(|b| needs.iter().find(|(_, need)| need.total() <= b).copied()).unwrap_or(least);
+        return Ok((n, need, 0));
+    }
+    let free = free.ok_or_else(|| {
         format!(
             "{}: its kernels did not load ({})",
             card.name,
@@ -824,14 +984,25 @@ fn fits(
     ))
 }
 
-#[cfg(feature = "cuda")]
+/// What the serving card's driver last said went wrong.
 fn last_driver_error() -> Option<String> {
-    mylodon_kernels::cuda::last_driver_error()
+    #[cfg(feature = "vulkan")]
+    if LOWERING.get() == Some(&Lowering::SpirV) {
+        return mylodon_kernels::vulkan::last_vulkan_error();
+    }
+    #[cfg(feature = "cuda")]
+    return mylodon_kernels::cuda::last_driver_error();
+    #[cfg(not(feature = "cuda"))]
+    None
 }
 
-#[cfg(not(feature = "cuda"))]
-fn last_driver_error() -> Option<String> {
-    None
+/// `why`, with the driver's own words where it is the bare "device error" a failed launch or
+/// allocation gives.
+fn explained(why: String) -> String {
+    match last_driver_error() {
+        Some(said) if why.ends_with("device error") => format!("{why}: {said}"),
+        _ => why,
+    }
 }
 
 /// `r`'s sampling, as the engine takes it.
@@ -875,7 +1046,7 @@ impl PoolSink {
                     logprobs: d.logprobs,
                 })
             }
-            Out::Failed(why) => Event::Failed(why),
+            Out::Failed(why) => Event::Failed(explained(why)),
         };
         self.ended |= !matches!(e, Event::Text(_));
         (self.events)(e);
@@ -964,7 +1135,7 @@ fn ask_of(job: Job, generated: &Arc<AtomicUsize>, constraints: &mut Constraints)
 /// One constrained reply on a one-reply worker: a pool of one, stepped to its end.
 fn answer_pooled(session: &mut GpuSession, job: Job, generated: &Arc<AtomicUsize>, constraints: &mut Constraints) {
     let Some((ask, mut sink)) = ask_of(job, generated, constraints) else { return };
-    let mut pool = match session.pool(1) {
+    let mut pool = match session.pool_of_one() {
         Ok(p) => p,
         Err(why) => {
             sink.send(Out::Failed(why));
@@ -973,11 +1144,14 @@ fn answer_pooled(session: &mut GpuSession, job: Job, generated: &Arc<AtomicUsize
     };
     pool.admit(ask, Box::new(move |o| sink.send(o)));
     while pool.busy() {
+        // A step that failed or panicked: the reply has been told, and the conversation is forgotten.
         let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.step()));
-        if stepped.is_err() {
+        if !matches!(stepped, Ok(Ok(()))) {
             return;
         }
     }
+    let cache = pool.into_cache();
+    session.keep(cache);
 }
 
 fn run_pool(
