@@ -3,6 +3,21 @@
 Mylodon follows semantic versioning. Below 1.0, a minor release (0.x) may change the command line, the HTTP
 extensions or the library's API; a patch release (0.x.y) does not.
 
+## 0.2.1 - 2026-12-30
+
+- Fixed: the server kept working for clients that had left. A client that closes its connection is now noticed within
+  about half a second, also while its request waits in line and while a reply that is not streamed is being made. A
+  request whose client left while it waited is never started.
+  A client that closes only its sending side counts as gone: keep both open until the reply has arrived.
+- Fixed: one client could use up the server's memory. The first line and headers of a request are now held to 64 KB
+  while they are read, and room for a body is taken as it arrives, not when its size is announced.
+- Added: limits on connections. At most 256 are open at once, and one more is answered with status 503. A connection on
+  which nothing is sent or taken for two minutes is closed.
+- Fixed: a client that hung up before its connection was accepted could stop the server.
+- Not covered: there is still no login and no limit per person, and a body sent slowly but steadily is waited for.
+  Keep a proxy in front of a server that others can reach.
+- Unchanged: kernels, speed and the words of replies.
+
 ## 0.2.0 - 2026-12-24
 
 - Added: Vulkan, experimental, as a build option (`--features vulkan`). One reply at a time, on

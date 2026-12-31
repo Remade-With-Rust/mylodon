@@ -562,8 +562,9 @@ impl Model {
                 }
                 let _ = ready.send(Ok(memory));
                 // One reply at a time, in the order asked, until every handle is dropped.
-                for Job { request, mut events, cancel: flag } in inbox {
+                for job in inbox {
                     count.store(0, Ordering::Relaxed);
+                    let Some(Job { request, mut events, cancel: flag }) = wanted(job) else { continue };
                     // A constrained reply runs as a pool of one (the grammar's masks are applied
                     // there, token by token).
                     if request.constrained() {
@@ -1106,9 +1107,29 @@ impl Constraints {
     }
 }
 
-/// `job`'s [`Ask`] for the pool (its constraint made), or its failure told.
+/// `job`, unless it was cancelled while it waited in line: then it is told so, and none of its prompt is read.
+fn wanted(mut job: Job) -> Option<Job> {
+    if !job.cancel.load(Ordering::Relaxed) {
+        return Some(job);
+    }
+    (job.events)(Event::Done(Completion {
+        text: String::new(),
+        thinking: None,
+        content: String::new(),
+        tool_calls: Vec::new(),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        first_token: Duration::ZERO,
+        decode: Duration::ZERO,
+        finish: Finish::Cancelled,
+        logprobs: Vec::new(),
+    }));
+    None
+}
+
+/// `job`'s [`Ask`] for the pool (its constraint made), or `None`: cancelled, or its failure told.
 fn ask_of(job: Job, generated: &Arc<AtomicUsize>, constraints: &mut Constraints) -> Option<(Ask, PoolSink)> {
-    let Job { request: r, events, cancel } = job;
+    let Job { request: r, events, cancel } = wanted(job)?;
     let mut sink = PoolSink { events, ended: false };
     let constraint = match constraints.make(&r) {
         Ok(c) => c,

@@ -5,11 +5,12 @@
 //! Routes: `POST /v1/chat/completions`, `GET /v1/models`, `GET /health`, and `GET /stats` (an
 //! instrument: this process's device memory and the engine's admissions, prefills and steps).
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -19,8 +20,78 @@ use crate::{Completion, Event, Finish, Message, Model, Request, ResponseFormat, 
 const HEAD_MAX: usize = 64 << 10;
 /// The largest request body, in bytes.
 const BODY_MAX: usize = 16 << 20;
+/// The most connections open at once: one more is told so (503) and closed.
+const CONNECTIONS_MAX: usize = 256;
+/// How long a connection may send nothing while a request, or the next one, is waited for.
+const QUIET_MAX: Duration = Duration::from_secs(120);
+/// How often a reply being waited for or made looks whether its client is still there.
+const LOOK: Duration = Duration::from_millis(500);
+
+/// A reply's events, for as long as its client stays: waiting in line and a reply sent whole write
+/// nothing, so a client that left would otherwise be answered in full.
+struct Heard<'a> {
+    events: Receiver<Event>,
+    conn: &'a TcpStream,
+    looked: Instant,
+}
+
+impl<'a> Heard<'a> {
+    fn new(events: Receiver<Event>, conn: &'a TcpStream) -> Self {
+        Self { events, conn, looked: Instant::now() }
+    }
+
+    /// The next event (`None`: the last has been), or the error that the client has gone.
+    fn next(&mut self) -> std::io::Result<Option<Event>> {
+        loop {
+            if self.looked.elapsed() >= LOOK {
+                self.looked = Instant::now();
+                if gone(self.conn) {
+                    return Err(ErrorKind::ConnectionAborted.into());
+                }
+            }
+            match self.events.recv_timeout(LOOK) {
+                Ok(e) => return Ok(Some(e)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
+    }
+}
+
+/// Whether the client closed `conn` (looked at without waiting; what it sent stays unread).
+fn gone(conn: &TcpStream) -> bool {
+    if conn.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let seen = conn.peek(&mut [0]);
+    let back = conn.set_nonblocking(false);
+    back.is_err()
+        || match seen {
+            Ok(n) => n == 0,
+            Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+        }
+}
 
 static IDS: AtomicU64 = AtomicU64::new(1);
+/// The connections open now.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// One open connection's place among [`CONNECTIONS_MAX`], given back when it ends, however it ends.
+struct Place;
+
+impl Place {
+    fn take() -> Option<Self> {
+        let place = Self;
+        // (Past the limit `place` drops here, and its count with it.)
+        (OPEN.fetch_add(1, Ordering::Relaxed) < CONNECTIONS_MAX).then_some(place)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Serve `model` (called `name` in responses) on `listener` until it fails.
 ///
@@ -29,9 +100,30 @@ static IDS: AtomicU64 = AtomicU64::new(1);
 pub fn serve(model: &Arc<Model>, name: &str, listener: &TcpListener) -> Result<(), String> {
     let name: Arc<str> = Arc::from(name);
     for conn in listener.incoming() {
-        let conn = conn.map_err(|e| format!("accept: {e}"))?;
+        let mut conn = match conn {
+            Ok(c) => c,
+            // A client that hung up before it was accepted: its own affair, not the server's end.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("accept: {e}")),
+        };
+        // Neither side of a connection may hold its thread for ever.
+        let _ = conn.set_read_timeout(Some(QUIET_MAX));
+        let _ = conn.set_write_timeout(Some(QUIET_MAX));
+        let Some(place) = Place::take() else {
+            let _ = respond(&mut conn, 503, &error_json("too many connections are open; try again later"));
+            continue;
+        };
         let (model, name) = (Arc::clone(model), Arc::clone(&name));
-        std::thread::spawn(move || {
+        // (A thread the system refuses closes this connection, not the server.)
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _place = place;
             let _ = connection(conn, &model, &name);
         });
     }
@@ -51,8 +143,11 @@ fn connection(conn: TcpStream, model: &Model, name: &str) -> std::io::Result<()>
             respond(&mut out, 413, &error_json("the request body is too large"))?;
             return Ok(());
         }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body)?;
+        // Room as the body arrives, not for what its header promises.
+        let mut body = Vec::new();
+        if (&mut reader).take(length as u64).read_to_end(&mut body)? < length {
+            return Ok(());
+        }
         let close = header("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
         match (method.as_str(), path.split('?').next().unwrap_or("")) {
             ("GET", "/health") => respond(&mut out, 200, &json!({"status": "ok"}))?,
@@ -82,31 +177,28 @@ fn connection(conn: TcpStream, model: &Model, name: &str) -> std::io::Result<()>
 
 type Head = (String, String, Vec<(String, String)>);
 
-/// The next request's line and headers (`None`: the connection closed).
-fn head(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<Head>> {
+/// The next request's line and headers (`None`: the connection closed), of at most [`HEAD_MAX`]
+/// bytes together: no more than that is read, or kept, of a line that does not end.
+fn head(reader: &mut impl BufRead) -> std::io::Result<Option<Head>> {
+    let mut reader = reader.take(HEAD_MAX as u64);
+    let too_large = || std::io::Error::other("the request head is too large");
     let mut line = String::new();
-    let mut read = 0;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
-            return Ok(None);
+            return if reader.limit() == 0 { Err(too_large()) } else { Ok(None) };
         }
         if !line.trim().is_empty() {
             break;
         }
     }
-    read += line.len();
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next().unwrap_or("").to_owned(), parts.next().unwrap_or("").to_owned());
     let mut headers = Vec::new();
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 {
-            return Ok(None);
-        }
-        read += h.len();
-        if read > HEAD_MAX {
-            return Err(std::io::Error::other("the request head is too large"));
+            return if reader.limit() == 0 { Err(too_large()) } else { Ok(None) };
         }
         let h = h.trim_end();
         if h.is_empty() {
@@ -161,6 +253,7 @@ fn respond(out: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()
         400 => "Bad Request",
         404 => "Not Found",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     write!(
@@ -349,7 +442,9 @@ fn chat(out: &mut TcpStream, model: &Model, name: &str, v: &Value) -> std::io::R
     let id = IDS.fetch_add(1, Ordering::Relaxed);
     let (events, cancel) = model.chat_cancellable(request);
     if !stream {
-        for e in events {
+        let conn = out.try_clone()?;
+        let mut events = Heard::new(events, &conn);
+        while let Some(e) = events.next().inspect_err(|_| cancel.cancel())? {
             match e {
                 Event::Text(_) => {}
                 Event::Failed(why) => return respond(out, 400, &error_json(&why)),
@@ -396,7 +491,9 @@ fn chat(out: &mut TcpStream, model: &Model, name: &str, v: &Value) -> std::io::R
     let mut split = Splitter::default();
     let go = |out: &mut TcpStream| -> std::io::Result<()> {
         send(out, json!({"role": "assistant", "content": ""}), None, None)?;
-        for e in events {
+        let conn = out.try_clone()?;
+        let mut events = Heard::new(events, &conn);
+        while let Some(e) = events.next()? {
             match e {
                 Event::Text(piece) => {
                     for (field, text) in split.push(&piece) {
@@ -436,7 +533,7 @@ fn chat(out: &mut TcpStream, model: &Model, name: &str, v: &Value) -> std::io::R
         out.flush()
     };
     let r = go(out);
-    // A client gone mid-reply: its reply ends at its next token.
+    // A client gone: its reply ends at its next token, or never starts.
     if r.is_err() {
         cancel.cancel();
     }

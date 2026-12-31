@@ -19,7 +19,7 @@ cuda = ["mylodon/cuda"]
 vulkan = ["mylodon/vulkan"]
 
 [dependencies]
-mylodon = { path = "../mylodon" , version = "0.2.0" }
+mylodon = { path = "../mylodon" , version = "0.2.1" }
 mylodon-alloc = { workspace = true }
 
 [lints]

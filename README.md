@@ -19,7 +19,7 @@ generated alone. No C toolchain, no Python, no CUDA toolkit: the GPU driver is l
 kernels are compiled in.
 
 ```sh
-cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.2.0 --locked mylodon-serve
+cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.2.1 --locked mylodon-serve
 mylodon serve Qwen3-4B-Q4_K_M.gguf --port 8080
 ```
 
@@ -152,9 +152,9 @@ output.
 
 ```sh
 # Vulkan only, for a machine without an NVIDIA card:
-cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.2.0 --locked mylodon-serve --no-default-features --features vulkan
+cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.2.1 --locked mylodon-serve --no-default-features --features vulkan
 # Both; `MYLODON_GPU=vulkan` then picks Vulkan where CUDA would run:
-cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.2.0 --locked mylodon-serve --features vulkan
+cargo install --git https://github.com/Remade-With-Rust/mylodon --tag v0.2.1 --locked mylodon-serve --features vulkan
 ```
 
 - **Tested on one card:** an RTX 4060 Laptop GPU, on Windows. **AMD cards have not been tried**, and may be
@@ -213,7 +213,7 @@ patches. A program that uses the library repeats them in its own workspace:
 
 ```toml
 [dependencies]
-mylodon = { git = "https://github.com/Remade-With-Rust/mylodon", tag = "v0.2.0", features = ["cuda"] }
+mylodon = { git = "https://github.com/Remade-With-Rust/mylodon", tag = "v0.2.1", features = ["cuda"] }
 
 [patch.crates-io]
 serde_json = { git = "https://github.com/Remade-With-Rust/rusty_json_turbo", branch = "master" }
